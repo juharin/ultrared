@@ -45,19 +45,26 @@ func openSessionLog(dir, id string, resuming bool) (*os.File, []session.Event, e
 	return f, events, nil
 }
 
-// recap describes a resumed session in one line: how many turns it had and
-// the model's last words.
+// recap describes a resumed session in one line: how many turns it had, the
+// tokens they used (logs from before usage was recorded have none) and the
+// model's last words.
 func recap(events []session.Event) string {
 	turns, last := 0, ""
+	var tokens tokenTally
 	for _, e := range events {
 		switch e.Type {
 		case session.UserMessage:
 			turns++
+		case session.ModelResponse:
+			tokens.add(e.Usage)
 		case session.AssistantText:
 			last = e.Text
 		}
 	}
 	s := fmt.Sprintf("%d earlier turn(s)", turns)
+	if tokens.total() > 0 {
+		s += fmt.Sprintf(", %s tokens", kilo(tokens.total()))
+	}
 	if last != "" {
 		s += ". Last reply: " + truncate(last, 200)
 	}

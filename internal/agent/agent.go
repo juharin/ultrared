@@ -74,6 +74,12 @@ func (a *Agent) Send(ctx context.Context, userText string) (err error) {
 		a.step++
 		step := a.step
 		a.conversation = append(a.conversation, msg.ToParam())
+		a.emit(session.Event{Type: session.ModelResponse, Step: step, StopReason: string(msg.StopReason), Usage: &session.Usage{
+			InputTokens:              msg.Usage.InputTokens,
+			CacheReadInputTokens:     msg.Usage.CacheReadInputTokens,
+			CacheCreationInputTokens: msg.Usage.CacheCreationInputTokens,
+			OutputTokens:             msg.Usage.OutputTokens,
+		}})
 
 		var results []anthropic.ContentBlockParamUnion
 		for _, block := range msg.Content {
@@ -185,6 +191,11 @@ func (a *Agent) infer(ctx context.Context) (*anthropic.Message, error) {
 		System:    []anthropic.TextBlockParam{{Text: systemPrompt + loadAgentsMD(ctx, a.Exec)}},
 		Messages:  a.conversation,
 		Tools:     params,
+		// Cache the whole request: the marker goes on its last block, so the
+		// next step reads tools, system prompt and history up to here from
+		// the cache. The prefix must stay byte-identical for that, so nothing
+		// in the tools or system prompt may change between requests.
+		CacheControl: anthropic.NewCacheControlEphemeralParam(),
 	})
 }
 

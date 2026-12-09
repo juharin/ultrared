@@ -15,6 +15,7 @@ type Type string
 
 const (
 	UserMessage       Type = "user_message"       // Text: what the user sent
+	ModelResponse     Type = "model_response"     // StopReason, Usage: the model answered; its content follows as assistant_text and tool_call
 	AssistantText     Type = "assistant_text"     // Text: a text block from the model
 	ToolCall          Type = "tool_call"          // ToolUseID, Tool, Input: the model asked to run a tool
 	ApprovalRequested Type = "approval_requested" // ToolUseID, Tool, Input: the loop waits until a client answers
@@ -31,7 +32,8 @@ type Event struct {
 	Time    time.Time `json:"time"`
 	Type    Type      `json:"type"`
 	// Step is the model response an event belongs to: 1, 2, 3, … across the
-	// session. Set on assistant_text, tool_call, approval_* and tool_result;
+	// session. Set on model_response, assistant_text, tool_call, approval_*
+	// and tool_result;
 	// it tells one response with two tool calls apart from two responses.
 	Step int64 `json:"step,omitempty"`
 
@@ -43,4 +45,17 @@ type Event struct {
 	IsError   bool            `json:"is_error,omitempty"`
 	Approved  *bool           `json:"approved,omitempty"` // a pointer, so that "denied" (false) is still sent
 	Error     string          `json:"error,omitempty"`
+
+	StopReason string `json:"stop_reason,omitempty"` // why the model stopped: end_turn, tool_use, max_tokens, …
+	Usage      *Usage `json:"usage,omitempty"`
+}
+
+// Usage is the tokens one model response used, as the API reports them.
+// InputTokens counts only the input that was neither read from nor written to
+// the prompt cache, so the whole input is the sum of the three input fields.
+type Usage struct {
+	InputTokens              int64 `json:"input_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
 }
