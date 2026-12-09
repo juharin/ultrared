@@ -32,6 +32,15 @@ import (
 // `cat a.txt`, then a final answer; any later request gets a plain answer.
 // wantFile is what the bash result must contain when it comes back: "x = 2"
 // if the edit ran, "x = 1" if it didn't.
+// fakeUsage is the token usage the fake API reports for its nth response,
+// different for each response so tests can tell them apart.
+func fakeUsage(n int) map[string]int {
+	return map[string]int{
+		"input_tokens": 100 * n, "output_tokens": 10 * n,
+		"cache_read_input_tokens": 1000 * n, "cache_creation_input_tokens": 50 * n,
+	}
+}
+
 func fakeAnthropic(t *testing.T, wantFile string) *httptest.Server {
 	var mu sync.Mutex
 	step := 0
@@ -46,10 +55,16 @@ func fakeAnthropic(t *testing.T, wantFile string) *httptest.Server {
 					Required []string `json:"required"`
 				} `json:"input_schema"`
 			} `json:"tools"`
-			Messages []json.RawMessage `json:"messages"`
+			Messages     []json.RawMessage `json:"messages"`
+			CacheControl *struct {
+				Type string `json:"type"`
+			} `json:"cache_control"`
 		}
 		if err := json.Unmarshal(body, &req); err != nil {
 			t.Errorf("bad request json: %v", err)
+		}
+		if req.CacheControl == nil || req.CacheControl.Type != "ephemeral" {
+			t.Errorf("request does not ask for prompt caching: %s", body)
 		}
 		for _, tool := range req.Tools {
 			if len(tool.InputSchema.Required) == 0 {
@@ -88,7 +103,7 @@ func fakeAnthropic(t *testing.T, wantFile string) *httptest.Server {
 		json.NewEncoder(w).Encode(map[string]any{
 			"id": "msg", "type": "message", "role": "assistant", "model": "fake",
 			"content": content, "stop_reason": stop, "stop_sequence": nil,
-			"usage": map[string]int{"input_tokens": 1, "output_tokens": 1},
+			"usage": fakeUsage(step),
 		})
 	}))
 	t.Cleanup(srv.Close)
@@ -188,9 +203,9 @@ func TestEventSequence(t *testing.T) {
 
 	want := []session.Type{
 		session.UserMessage,
-		session.AssistantText, session.ToolCall, session.ToolResult,
-		session.ToolCall, session.ToolResult,
-		session.AssistantText,
+		session.ModelResponse, session.AssistantText, session.ToolCall, session.ToolResult,
+		session.ModelResponse, session.ToolCall, session.ToolResult,
+		session.ModelResponse, session.AssistantText,
 		session.TurnDone,
 	}
 	if got := typesOf(events); !reflect.DeepEqual(got, want) {
@@ -394,6 +409,7 @@ func TestEventSteps(t *testing.T) {
 	}
 	want := map[session.Type][]int64{
 		session.UserMessage:   {0},
+		session.ModelResponse: {1, 2, 3},
 		session.AssistantText: {1, 3},
 		session.ToolCall:      {1, 2},
 		session.ToolResult:    {1, 2},
@@ -529,5 +545,39 @@ func TestRestoreRejectsBadLogs(t *testing.T) {
 	}
 	if err := used.Restore([]session.Event{ok}); err == nil {
 		t.Error("Restore into an agent that already has a conversation succeeded")
+	}
+}
+
+// Every model response is reported as a model_response event with its stop
+// reason and token usage, so clients can show cost and the log keeps it.
+func TestModelResponseEvents(t *testing.T) {
+	ws := workspace(t)
+	srv := fakeAnthropic(t, "x = 2")
+	var events []session.Event
+	a := newAgent(srv, &executor.Local{Root: ws})
+	a.Emit = func(e session.Event) { events = append(events, e) }
+	if err := a.Send(context.Background(), "go"); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []session.Event
+	for _, e := range events {
+		if e.Type == session.ModelResponse {
+			got = append(got, e)
+		}
+	}
+	wantStops := []string{"tool_use", "tool_use", "end_turn"}
+	if len(got) != len(wantStops) {
+		t.Fatalf("got %d model_response events, want %d", len(got), len(wantStops))
+	}
+	for i, e := range got {
+		n := int64(i + 1)
+		if e.Step != n || e.StopReason != wantStops[i] {
+			t.Errorf("response %d: step %d, stop %q; want step %d, stop %q", n, e.Step, e.StopReason, n, wantStops[i])
+		}
+		want := session.Usage{InputTokens: 100 * n, OutputTokens: 10 * n, CacheReadInputTokens: 1000 * n, CacheCreationInputTokens: 50 * n}
+		if e.Usage == nil || *e.Usage != want {
+			t.Errorf("response %d: usage %+v, want %+v", n, e.Usage, want)
+		}
 	}
 }

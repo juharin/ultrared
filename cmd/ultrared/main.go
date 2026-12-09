@@ -104,7 +104,10 @@ func main() {
 	}
 
 	// The CLI is a client of the agent's event stream: it logs and renders
-	// every event, and answers approval requests from the keyboard.
+	// every event, answers approval requests from the keyboard, and adds up
+	// each turn's token usage.
+	var turnTokens tokenTally
+	cutOff := false // a reply this turn hit max_tokens
 	ag.Emit = func(e session.Event) {
 		if eventLog != nil {
 			if err := eventLog.Encode(e); err != nil {
@@ -112,6 +115,19 @@ func main() {
 			}
 		}
 		render(e)
+		switch e.Type {
+		case session.ModelResponse:
+			turnTokens.add(e.Usage)
+			cutOff = cutOff || e.StopReason == "max_tokens"
+		case session.TurnDone:
+			if cutOff {
+				fmt.Println("\033[31m  (a reply hit max_tokens and was cut off)\033[0m")
+			}
+			if line := turnTokens.String(); line != "" {
+				fmt.Printf("\033[90m  %s\033[0m\n", line)
+			}
+			turnTokens, cutOff = tokenTally{}, false
+		}
 		if e.Type == session.ApprovalRequested {
 			// The tool_call line just above shows the input.
 			fmt.Printf("  \033[31mallow\033[0m %s? [y/N] ", e.Tool)
@@ -158,7 +174,8 @@ func main() {
 
 // render prints the events a person wants to see. user_message is what they
 // just typed, and approval_resolved is their own answer, so both are skipped;
-// turn_done errors are printed by the prompt loop.
+// turn_done errors are printed by the prompt loop, and model_response (token
+// usage, max_tokens cut-offs) is summed up per turn in Emit.
 func render(e session.Event) {
 	switch e.Type {
 	case session.AssistantText:
