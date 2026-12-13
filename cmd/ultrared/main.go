@@ -99,6 +99,7 @@ func main() {
 	}
 
 	ag.Exec = ex
+	ag.Environment = describeEnvironment(ctx, ex, *image != "", *network)
 	if !*yolo {
 		ag.NeedsApproval = func(name string, _ json.RawMessage) bool { return name != "read_file" }
 	}

@@ -28,6 +28,11 @@ type Agent struct {
 	MaxTurns  int
 	SessionID string // stamped on every event
 
+	// Environment tells the model where its tools run: the sandbox, whether
+	// it has network, what is installed. It goes into the system prompt, so
+	// it must not change during a session, or the prompt cache misses.
+	Environment string
+
 	// Emit receives every event, in order, on the goroutine running Send.
 	// It may call Resolve. nil drops events.
 	Emit func(session.Event)
@@ -188,7 +193,7 @@ func (a *Agent) infer(ctx context.Context) (*anthropic.Message, error) {
 	return a.Client.Messages.New(ctx, anthropic.MessageNewParams{
 		Model:     a.Model,
 		MaxTokens: 16_000, // 1024 is too small: long edits get cut off mid tool call
-		System:    []anthropic.TextBlockParam{{Text: systemPrompt + loadAgentsMD(ctx, a.Exec)}},
+		System:    []anthropic.TextBlockParam{{Text: systemPrompt + a.environment() + loadAgentsMD(ctx, a.Exec)}},
 		Messages:  a.conversation,
 		Tools:     params,
 		// Cache the whole request: the marker goes on its last block, so the
@@ -197,6 +202,13 @@ func (a *Agent) infer(ctx context.Context) (*anthropic.Message, error) {
 		// in the tools or system prompt may change between requests.
 		CacheControl: anthropic.NewCacheControlEphemeralParam(),
 	})
+}
+
+func (a *Agent) environment() string {
+	if a.Environment == "" {
+		return ""
+	}
+	return "\n\n<environment>\n" + a.Environment + "\n</environment>"
 }
 
 func loadAgentsMD(ctx context.Context, ex executor.Executor) string {
