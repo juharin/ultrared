@@ -68,6 +68,9 @@ func (a *Agent) Restore(events []session.Event) error {
 		if e.Session != id {
 			return fmt.Errorf("restore: event %d is from session %q, not %q", i+1, e.Session, id)
 		}
+		if e.Type.Ephemeral() { // previews, if a client logged them; the record follows
+			continue
+		}
 		if e.Seq <= lastSeq {
 			return fmt.Errorf("restore: event %d has seq %d, after seq %d", i+1, e.Seq, lastSeq)
 		}

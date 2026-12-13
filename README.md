@@ -39,8 +39,9 @@ task resume ID=3f9a1c0b2d4e        # continue one (pass the same DIR it used)
 
 **How `task run` works:**
 - It loads `.env`, builds the `ultrared-sandbox` image if it's missing or `sandbox/Dockerfile` changed, and runs `go run ./cmd/ultrared -docker ultrared-sandbox`.
+- The model's replies stream: text appears as it is generated. Tool calls show once the whole response has arrived, so a long `write_file` still shows nothing until the file is written in full.
 - After each turn the CLI prints a dim line with the turn's token usage: how many model requests, input tokens (and how many came from or went into the prompt cache) and output tokens. Each response's usage is also in the session log, as a `model_response` event.
-- The default workspace is `.tmp/workspace`, and each session's event log goes to `.tmp/sessions/<id>.jsonl` (one JSON event per line). `.tmp/` is gitignored, and Go tooling skips it because its name starts with a dot, so agent-written code never mixes with the project's.
+- The default workspace is `.tmp/workspace`, and each session's event log goes to `.tmp/sessions/<id>.jsonl` (one JSON event per line). The `text_delta` events that stream the text are not logged; the full text follows as `assistant_text`. `.tmp/` is gitignored, and Go tooling skips it because its name starts with a dot, so agent-written code never mixes with the project's.
 - The sandbox image has Go, Node.js (the current LTS, with npm), git and ripgrep. The container has no network unless you pass `-net`, so `npm install`, or `go test` in a workspace whose modules aren't downloaded yet, needs `task run -- -net` (or `task resume ID=… -- -net`).
 - `task sandbox` pulls the newest base images when it builds, but it only rebuilds when `sandbox/Dockerfile` changes. `task sandbox --force` rebuilds it, e.g. to move to a newer Node LTS or Go patch release.
 - The model is told where its tools run: in a container or on the host, whether the network is on, and what the image has installed. The image lists that in `/etc/ultrared/sandbox.md`, written when it is built; other images may leave it out.

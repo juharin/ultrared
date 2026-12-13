@@ -72,7 +72,7 @@ func (a *Agent) Send(ctx context.Context, userText string) (err error) {
 		anthropic.NewUserMessage(anthropic.NewTextBlock(userText)))
 
 	for turn := 0; turn < a.MaxTurns; turn++ {
-		msg, err := a.infer(ctx)
+		msg, err := a.infer(ctx, a.step+1)
 		if err != nil {
 			return err
 		}
@@ -181,7 +181,59 @@ func (a *Agent) emit(e session.Event) {
 	}
 }
 
-func (a *Agent) infer(ctx context.Context) (*anthropic.Message, error) {
+// preview stamps an ephemeral event (see session.Type.Ephemeral) and hands it
+// to Emit. It takes no seq: seq numbers only the events a session keeps.
+func (a *Agent) preview(e session.Event) {
+	e.Session = a.SessionID
+	e.Time = time.Now().UTC()
+	if a.Emit != nil {
+		a.Emit(e)
+	}
+}
+
+// infer streams the model's next response, emitting text_delta events for
+// step as text arrives, and returns the complete response. A stream that ends
+// before message_stop is an error, so a half-received response is never used.
+func (a *Agent) infer(ctx context.Context, step int64) (*anthropic.Message, error) {
+	stream := a.Client.Messages.NewStreaming(ctx, a.request(ctx))
+	defer stream.Close()
+
+	var msg anthropic.Message
+	complete := false
+	textBlocks := 0
+	for stream.Next() {
+		ev := stream.Current()
+		if err := msg.Accumulate(ev); err != nil {
+			return nil, fmt.Errorf("response stream: %w", err)
+		}
+		switch ev.Type {
+		case "content_block_start":
+			if ev.ContentBlock.Type == "text" {
+				textBlocks++
+			}
+		case "content_block_delta":
+			if ev.Delta.Type != "text_delta" || ev.Delta.Text == "" {
+				continue
+			}
+			text := ev.Delta.Text
+			if textBlocks > 1 && msg.Content[ev.Index].Text == text { // first piece of a later text block
+				text = "\n\n" + text
+			}
+			a.preview(session.Event{Type: session.TextDelta, Step: step, Text: text})
+		case "message_stop":
+			complete = true
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return nil, err
+	}
+	if !complete {
+		return nil, fmt.Errorf("the response stream ended before the response was complete")
+	}
+	return &msg, nil
+}
+
+func (a *Agent) request(ctx context.Context) anthropic.MessageNewParams {
 	params := make([]anthropic.ToolUnionParam, 0, len(a.Tools))
 	for _, t := range a.Tools {
 		params = append(params, anthropic.ToolUnionParam{OfTool: &anthropic.ToolParam{
@@ -190,7 +242,7 @@ func (a *Agent) infer(ctx context.Context) (*anthropic.Message, error) {
 			InputSchema: t.InputSchema,
 		}})
 	}
-	return a.Client.Messages.New(ctx, anthropic.MessageNewParams{
+	return anthropic.MessageNewParams{
 		Model:     a.Model,
 		MaxTokens: 16_000, // 1024 is too small: long edits get cut off mid tool call
 		System:    []anthropic.TextBlockParam{{Text: systemPrompt + a.environment() + loadAgentsMD(ctx, a.Exec)}},
@@ -201,7 +253,7 @@ func (a *Agent) infer(ctx context.Context) (*anthropic.Message, error) {
 		// the cache. The prefix must stay byte-identical for that, so nothing
 		// in the tools or system prompt may change between requests.
 		CacheControl: anthropic.NewCacheControlEphemeralParam(),
-	})
+	}
 }
 
 func (a *Agent) environment() string {

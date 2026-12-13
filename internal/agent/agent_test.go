@@ -56,12 +56,16 @@ func fakeAnthropic(t *testing.T, wantFile string) *httptest.Server {
 				} `json:"input_schema"`
 			} `json:"tools"`
 			Messages     []json.RawMessage `json:"messages"`
+			Stream       bool              `json:"stream"`
 			CacheControl *struct {
 				Type string `json:"type"`
 			} `json:"cache_control"`
 		}
 		if err := json.Unmarshal(body, &req); err != nil {
 			t.Errorf("bad request json: %v", err)
+		}
+		if !req.Stream {
+			t.Errorf("request does not ask for a stream: %s", body)
 		}
 		if req.CacheControl == nil || req.CacheControl.Type != "ephemeral" {
 			t.Errorf("request does not ask for prompt caching: %s", body)
@@ -99,12 +103,7 @@ func fakeAnthropic(t *testing.T, wantFile string) *httptest.Server {
 			content = []map[string]any{{"type": "text", "text": "Still here."}}
 			stop = "end_turn"
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"id": "msg", "type": "message", "role": "assistant", "model": "fake",
-			"content": content, "stop_reason": stop, "stop_sequence": nil,
-			"usage": fakeUsage(step),
-		})
+		writeStream(t, w, content, stop, fakeUsage(step))
 	}))
 	t.Cleanup(srv.Close)
 	return srv
@@ -138,6 +137,17 @@ func typesOf(events []session.Event) []session.Type {
 		ts = append(ts, e.Type)
 	}
 	return ts
+}
+
+// logged drops the events that are not kept in a session log.
+func logged(events []session.Event) []session.Event {
+	var out []session.Event
+	for _, e := range events {
+		if !e.Type.Ephemeral() {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func find(events []session.Event, typ session.Type, toolUseID string) (session.Event, int) {
@@ -200,6 +210,7 @@ func TestEventSequence(t *testing.T) {
 	if err := a.Send(context.Background(), "set x to 2"); err != nil {
 		t.Fatal(err)
 	}
+	events = logged(events) // text_delta previews are checked in TestTextDeltas
 
 	want := []session.Type{
 		session.UserMessage,
@@ -410,6 +421,7 @@ func TestEventSteps(t *testing.T) {
 	want := map[session.Type][]int64{
 		session.UserMessage:   {0},
 		session.ModelResponse: {1, 2, 3},
+		session.TextDelta:     {1, 1, 3, 3},
 		session.AssistantText: {1, 3},
 		session.ToolCall:      {1, 2},
 		session.ToolResult:    {1, 2},
@@ -608,12 +620,7 @@ func TestSystemPromptDescribesEnvironment(t *testing.T) {
 				for _, b := range req.System {
 					system += b.Text
 				}
-				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{
-					"id": "msg", "type": "message", "role": "assistant", "model": "fake",
-					"content": []map[string]any{{"type": "text", "text": "Hi."}}, "stop_reason": "end_turn",
-					"usage": fakeUsage(1),
-				})
+				writeStream(t, w, []map[string]any{{"type": "text", "text": "Hi."}}, "end_turn", fakeUsage(1))
 			}))
 			defer srv.Close()
 
@@ -637,5 +644,136 @@ func TestSystemPromptDescribesEnvironment(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestTextDeltas checks that a response's text reaches clients while it
+// streams: text_delta events, unnumbered, before the response's own events.
+func TestTextDeltas(t *testing.T) {
+	a := newAgent(fakeAnthropic(t, "x = 2"), &executor.Local{Root: workspace(t)})
+	var events []session.Event
+	a.Emit = func(e session.Event) { events = append(events, e) }
+	if err := a.Send(context.Background(), "set x to 2"); err != nil {
+		t.Fatal(err)
+	}
+
+	streamed := map[int64]string{}
+	deltas := map[int64]int{}
+	for i, e := range events {
+		if e.Type != session.TextDelta {
+			continue
+		}
+		if e.Seq != 0 {
+			t.Errorf("text_delta has seq %d; previews are not numbered", e.Seq)
+		}
+		if e.Session != "s1" || e.Time.IsZero() {
+			t.Errorf("text_delta not stamped: %+v", e)
+		}
+		if _, j := findStep(events, session.ModelResponse, e.Step); j < i {
+			t.Errorf("text_delta for step %d comes after its model_response", e.Step)
+		}
+		streamed[e.Step] += e.Text
+		deltas[e.Step]++
+	}
+	want := map[int64]string{1: "Editing.", 3: "Done."}
+	if !reflect.DeepEqual(streamed, want) {
+		t.Errorf("streamed text by step = %q, want %q", streamed, want)
+	}
+	for step, n := range deltas {
+		if n < 2 {
+			t.Errorf("step %d came in %d delta(s), want it in pieces", step, n)
+		}
+	}
+	// The durable events are numbered without gaps, as before streaming.
+	for i, e := range logged(events) {
+		if e.Seq != int64(i+1) {
+			t.Fatalf("logged event %d (%s) has seq %d", i, e.Type, e.Seq)
+		}
+	}
+}
+
+func findStep(events []session.Event, typ session.Type, step int64) (session.Event, int) {
+	for i, e := range events {
+		if e.Type == typ && e.Step == step {
+			return e, i
+		}
+	}
+	return session.Event{}, -1
+}
+
+// TestStreamEndsEarly checks that a stream cut off before message_stop is an
+// error, and that the half-received response is not kept.
+func TestStreamEndsEarly(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n")
+		fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+		fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Half a\"}}\n\n")
+		// The connection closes here, without message_stop.
+	}))
+	defer srv.Close()
+
+	a := newAgent(srv, &executor.Local{Root: workspace(t)})
+	var events []session.Event
+	a.Emit = func(e session.Event) { events = append(events, e) }
+	err := a.Send(context.Background(), "hi")
+	if err == nil || !strings.Contains(err.Error(), "stream") {
+		t.Fatalf("Send error = %v, want one about the stream", err)
+	}
+	if _, i := find(events, session.TextDelta, ""); i < 0 {
+		t.Errorf("no text_delta for the text that did arrive")
+	}
+	for _, typ := range []session.Type{session.ModelResponse, session.AssistantText} {
+		if _, i := find(events, typ, ""); i >= 0 {
+			t.Errorf("got %s for a response that never finished", typ)
+		}
+	}
+	if got := conversationJSON(t, a); strings.Contains(got, "Half a") {
+		t.Errorf("half a response was kept in the conversation: %s", got)
+	}
+}
+
+// A client may log text_delta events too; restoring skips them.
+func TestRestoreSkipsTextDeltas(t *testing.T) {
+	events := []session.Event{
+		{Seq: 1, Type: session.UserMessage, Text: "hi"},
+		{Seq: 0, Type: session.TextDelta, Step: 1, Text: "Hel"},
+		{Seq: 0, Type: session.TextDelta, Step: 1, Text: "lo."},
+		{Seq: 2, Type: session.ModelResponse, Step: 1, StopReason: "end_turn"},
+		{Seq: 3, Type: session.AssistantText, Step: 1, Text: "Hello."},
+		{Seq: 4, Type: session.TurnDone},
+	}
+	a := &Agent{}
+	if err := a.Restore(events); err != nil {
+		t.Fatal(err)
+	}
+	if got := conversationJSON(t, a); strings.Count(got, "Hel") != 1 {
+		t.Errorf("conversation = %s, want the assistant text once", got)
+	}
+}
+
+// Two text blocks in one response: the second block's deltas start with a
+// blank line, so the streamed text reads like the two blocks.
+func TestTextDeltasSeparateBlocks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeStream(t, w, []map[string]any{{"type": "text", "text": "One."}, {"type": "text", "text": "Two."}}, "end_turn", fakeUsage(1))
+	}))
+	defer srv.Close()
+	a := newAgent(srv, &executor.Local{Root: workspace(t)})
+	var streamed string
+	var texts []string
+	a.Emit = func(e session.Event) {
+		switch e.Type {
+		case session.TextDelta:
+			streamed += e.Text
+		case session.AssistantText:
+			texts = append(texts, e.Text)
+		}
+	}
+	if err := a.Send(context.Background(), "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Join(texts, "\n\n"); streamed != want || want != "One.\n\nTwo." {
+		t.Errorf("streamed %q, assistant texts %q", streamed, texts)
 	}
 }
