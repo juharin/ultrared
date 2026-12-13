@@ -51,13 +51,13 @@ tasks:
       - go build -o bin/ultrared ./cmd/ultrared
 
   sandbox:
-    desc: Build the sandbox image the agent's tools run in
+    desc: "Build the sandbox image the agent's tools run in (Go, Node.js LTS). It rebuilds when sandbox/Dockerfile changes; --force rebuilds it on newer base images"
     sources:
       - sandbox/Dockerfile
     status:
       - docker image inspect {{.SANDBOX_IMAGE}} >/dev/null 2>&1
     cmds:
-      - docker build -t {{.SANDBOX_IMAGE}} sandbox
+      - docker build --pull -t {{.SANDBOX_IMAGE}} sandbox
 
   run:
     desc: 'Run the agent with tools in the sandbox container. DIR=path sets the workspace (default .tmp/workspace); flags after --, e.g. task run -- -yolo'

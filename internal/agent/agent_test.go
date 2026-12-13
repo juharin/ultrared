@@ -581,3 +581,61 @@ func TestModelResponseEvents(t *testing.T) {
 		}
 	}
 }
+
+// TestSystemPromptDescribesEnvironment checks that Agent.Environment reaches
+// the model in the system prompt, next to the workspace's AGENTS.md.
+func TestSystemPromptDescribesEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		want      []string
+		dontWant  []string
+	}{
+		{"set", "Tools run in a container.\nThe network is off.",
+			[]string{"<environment>\nTools run in a container.\nThe network is off.\n</environment>", "Be terse."}, nil},
+		{"unset", "", []string{"Be terse."}, []string{"<environment>"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var system string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					System []struct {
+						Text string `json:"text"`
+					} `json:"system"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("bad request json: %v", err)
+				}
+				for _, b := range req.System {
+					system += b.Text
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(map[string]any{
+					"id": "msg", "type": "message", "role": "assistant", "model": "fake",
+					"content": []map[string]any{{"type": "text", "text": "Hi."}}, "stop_reason": "end_turn",
+					"usage": fakeUsage(1),
+				})
+			}))
+			defer srv.Close()
+
+			ws := t.TempDir()
+			if err := os.WriteFile(filepath.Join(ws, "AGENTS.md"), []byte("Be terse.\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			a := newAgent(srv, &executor.Local{Root: ws})
+			a.Environment = tc.env
+			if err := a.Send(context.Background(), "hi"); err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range tc.want {
+				if !strings.Contains(system, s) {
+					t.Errorf("system prompt lacks %q:\n%s", s, system)
+				}
+			}
+			for _, s := range tc.dontWant {
+				if strings.Contains(system, s) {
+					t.Errorf("system prompt has %q:\n%s", s, system)
+				}
+			}
+		})
+	}
+}
