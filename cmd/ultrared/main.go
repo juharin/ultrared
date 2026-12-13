@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -104,18 +105,20 @@ func main() {
 		ag.NeedsApproval = func(name string, _ json.RawMessage) bool { return name != "read_file" }
 	}
 
-	// The CLI is a client of the agent's event stream: it logs and renders
-	// every event, answers approval requests from the keyboard, and adds up
-	// each turn's token usage.
+	// The CLI is a client of the agent's event stream: it logs the session's
+	// events (not the ephemeral text_delta previews) and renders them,
+	// answers approval requests from the keyboard, and adds up each turn's
+	// token usage.
 	var turnTokens tokenTally
 	cutOff := false // a reply this turn hit max_tokens
+	out := &screen{w: os.Stdout}
 	ag.Emit = func(e session.Event) {
-		if eventLog != nil {
+		if eventLog != nil && !e.Type.Ephemeral() {
 			if err := eventLog.Encode(e); err != nil {
 				fmt.Fprintln(os.Stderr, "event log:", err)
 			}
 		}
-		render(e)
+		out.render(e)
 		switch e.Type {
 		case session.ModelResponse:
 			turnTokens.add(e.Usage)
@@ -173,18 +176,42 @@ func main() {
 	}
 }
 
-// render prints the events a person wants to see. user_message is what they
+// screen prints the events a person wants to see. user_message is what they
 // just typed, and approval_resolved is their own answer, so both are skipped;
 // turn_done errors are printed by the prompt loop, and model_response (token
 // usage, max_tokens cut-offs) is summed up per turn in Emit.
-func render(e session.Event) {
+//
+// The model's text is printed as it streams in (text_delta). The
+// assistant_text events that follow carry the same text, so they are skipped
+// for a step whose text was streamed.
+type screen struct {
+	w        io.Writer
+	midLine  bool  // streamed text has no newline yet
+	streamed int64 // the last step whose text was streamed
+}
+
+func (s *screen) render(e session.Event) {
+	if e.Type == session.TextDelta {
+		if !s.midLine {
+			fmt.Fprint(s.w, "\033[33mClaude\033[0m: ")
+		}
+		fmt.Fprint(s.w, e.Text)
+		s.midLine, s.streamed = true, e.Step
+		return
+	}
+	if s.midLine {
+		fmt.Fprintln(s.w)
+		s.midLine = false
+	}
 	switch e.Type {
 	case session.AssistantText:
-		fmt.Printf("\033[33mClaude\033[0m: %s\n", e.Text)
+		if e.Step != s.streamed {
+			fmt.Fprintf(s.w, "\033[33mClaude\033[0m: %s\n", e.Text)
+		}
 	case session.ToolCall:
-		fmt.Printf("\033[36m→ %s %s\033[0m\n", e.Tool, truncate(string(e.Input), 300))
+		fmt.Fprintf(s.w, "\033[36m→ %s %s\033[0m\n", e.Tool, truncate(string(e.Input), 300))
 	case session.ToolResult:
-		fmt.Printf("\033[90m  %s\033[0m\n", strings.ReplaceAll(truncate(e.Output, 200), "\n", "⏎"))
+		fmt.Fprintf(s.w, "\033[90m  %s\033[0m\n", strings.ReplaceAll(truncate(e.Output, 200), "\n", "⏎"))
 	}
 }
 

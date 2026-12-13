@@ -15,6 +15,7 @@ type Type string
 
 const (
 	UserMessage       Type = "user_message"       // Text: what the user sent
+	TextDelta         Type = "text_delta"         // Text: a piece of the model's text while it streams; ephemeral, see below
 	ModelResponse     Type = "model_response"     // StopReason, Usage: the model answered; its content follows as assistant_text and tool_call
 	AssistantText     Type = "assistant_text"     // Text: a text block from the model
 	ToolCall          Type = "tool_call"          // ToolUseID, Tool, Input: the model asked to run a tool
@@ -24,16 +25,26 @@ const (
 	TurnDone          Type = "turn_done"          // Error: set if the turn failed or was interrupted
 )
 
+// Ephemeral reports whether events of this type are previews rather than
+// part of the session's record. text_delta is the only one: it shows the
+// model's text while the response streams, and the same text follows in an
+// assistant_text event once the response is complete. Ephemeral events have
+// no seq (it is 0) and are not kept in the event log; a client that misses
+// them misses nothing it needs. When a response has several text blocks,
+// the deltas of a later block start with a blank line, so a step's deltas
+// joined read like its assistant_text events joined by blank lines.
+func (t Type) Ephemeral() bool { return t == TextDelta }
+
 // Event is one thing that happened in a session. Which fields are set depends
 // on Type (see the constants above); the rest are left empty.
 type Event struct {
 	Session string    `json:"session"`
-	Seq     int64     `json:"seq"` // 1, 2, 3, … within a session; a reconnecting client resumes after the last seq it saw
+	Seq     int64     `json:"seq"` // 1, 2, 3, … within a session; a reconnecting client resumes after the last seq it saw. 0 on ephemeral events
 	Time    time.Time `json:"time"`
 	Type    Type      `json:"type"`
 	// Step is the model response an event belongs to: 1, 2, 3, … across the
-	// session. Set on model_response, assistant_text, tool_call, approval_*
-	// and tool_result;
+	// session. Set on text_delta, model_response, assistant_text, tool_call,
+	// approval_* and tool_result;
 	// it tells one response with two tool calls apart from two responses.
 	Step int64 `json:"step,omitempty"`
 
