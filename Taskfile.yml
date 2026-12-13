@@ -52,6 +52,9 @@ tasks:
 
   sandbox:
     desc: "Build the sandbox image the agent's tools run in (Go, Node.js LTS). It rebuilds when sandbox/Dockerfile changes; --force rebuilds it on newer base images"
+    # Task skips the build only when both hold: the Dockerfile is unchanged
+    # since the last build (checksum in .task/) and the image exists. So an
+    # edited Dockerfile rebuilds even if an older image is there.
     sources:
       - sandbox/Dockerfile
     status:
