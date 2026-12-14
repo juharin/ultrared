@@ -291,3 +291,53 @@ func TestDecideResolvesPaths(t *testing.T) {
 		t.Errorf("bash cat: %s (%s)", got.Action, got.Reason)
 	}
 }
+
+// Words the shell expands can turn into anything. A $ expansion always
+// asks. And a command that could match a deny rule once expanded (a $
+// expansion, a glob or a brace standing for any words) asks even under
+// -yolo, so expansions can't slip a denied command through.
+func TestExpansions(t *testing.T) {
+	p := mustParse(t, `{"allow": ["bash(git *)", "bash(ls *)", "bash(cat *)", "bash(echo *)"], "deny": ["bash(git push *)"]}`)
+	for _, tc := range []struct {
+		cmd        string
+		want, yolo Action
+	}{
+		{"git ${x:=push} origin main", Ask, Ask},
+		{"git $x origin main", Ask, Ask},
+		{`git "$x" origin`, Ask, Ask},
+		{"x=push; git $x origin", Ask, Ask},
+		{"$X origin", Ask, Ask}, // X could be "git push"
+		{"git pu* origin", Ask, Ask},
+		{"git pu?h origin", Ask, Ask},
+		{"git pu[s]h origin", Ask, Ask},
+		{"git {push,} origin", Ask, Ask},
+		{"git $(echo push) origin", Ask, Ask},
+		{"git status $x", Ask, Allow}, // can't become push: an ordinary ask
+		{"ls $HOME", Ask, Allow},
+		{`ls "$HOME"`, Ask, Allow},
+		{"ls ${HOME}/src", Ask, Allow},
+		{"ls $1", Ask, Allow},
+		{"ls $@", Ask, Allow},
+		{"echo $((1 + 2))", Ask, Allow},
+		{"{ ls; }", Ask, Allow},
+		{"(ls)", Ask, Allow},
+		{"ls '$HOME'", Allow, Allow},
+		{`ls \$HOME`, Allow, Allow},
+		{"cat a$", Allow, Allow},  // a lone $ is just a character
+		{"ls *.go", Allow, Allow}, // globs in arguments are fine for allow rules
+		{"ls {a,b}.go", Allow, Allow},
+		{"git add *.go", Allow, Allow},
+		{"git status", Allow, Allow},
+		{"git push", Deny, Deny},
+		{"git push $x", Deny, Deny},
+	} {
+		p.Yolo = false
+		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.want {
+			t.Errorf("%s: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.want)
+		}
+		p.Yolo = true
+		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.yolo {
+			t.Errorf("yolo %s: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.yolo)
+		}
+	}
+}

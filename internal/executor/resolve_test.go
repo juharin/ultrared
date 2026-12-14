@@ -31,6 +31,12 @@ func resolveWorkspace(t *testing.T) (ws, outside string) {
 	must(os.Symlink(filepath.Join(outside, "secret"), filepath.Join(ws, "src", "out")))
 	must(os.Symlink("..", filepath.Join(ws, "src", "up")))
 	must(os.Symlink(outside, filepath.Join(ws, "src", "far")))
+	// A link followed by "..": the kernel goes to the target's parent, not
+	// back to src. lib/sub exists, so src/deep/.. is lib.
+	must(os.MkdirAll(filepath.Join(ws, "lib", "sub"), 0o755))
+	must(os.Symlink(filepath.Join("..", "lib", "sub"), filepath.Join(ws, "src", "deep")))
+	must(os.MkdirAll(filepath.Join(outside, "sub"), 0o755))
+	must(os.Symlink(filepath.Join(outside, "sub"), filepath.Join(ws, "src", "farsub")))
 	return ws, outside
 }
 
@@ -45,6 +51,9 @@ func checkResolve(t *testing.T, ex Executor, outside string) {
 		{"src/new.go", "src/new.go"},               // doesn't exist yet
 		{"src/newdir/x/y.go", "src/newdir/x/y.go"}, // nor do its directories
 		{".", "."},
+		{"src/deep/../new.go", "lib/new.go"},
+		{"src/deep/../../x", "x"},
+		{"src/farsub/../new.txt", outside + "/new.txt"},
 		{"src/out", outside + "/secret"},
 		{"src/far/new.txt", outside + "/new.txt"},
 		{"src/newdir/../../..", ""}, // leaves the workspace: an absolute path
@@ -105,6 +114,8 @@ func TestDockerResolve(t *testing.T) {
 		{"src/up/src/a.go", "src/a.go"},
 		{"src/newdir/x/y.go", "src/newdir/x/y.go"},
 		{"/workspace/src/in", "src/a.go"},
+		{"src/deep/../new.go", "lib/new.go"},
+		{"/workspace/src/deep/../new.go", "lib/new.go"},
 		{"/etc/passwd", "/etc/passwd"},
 	} {
 		got, err := d.Resolve(context.Background(), tc.path)
@@ -112,7 +123,7 @@ func TestDockerResolve(t *testing.T) {
 			t.Errorf("Resolve(%q) = %q, %v; want %q", tc.path, got, err, tc.want)
 		}
 	}
-	for _, p := range []string{"src/out", "src/far/new.txt", "src/newdir/../../.."} {
+	for _, p := range []string{"src/out", "src/far/new.txt", "src/newdir/../../..", "src/farsub/../new.txt"} {
 		got, err := d.Resolve(context.Background(), p)
 		if err != nil || got == "" || got[0] != '/' {
 			t.Errorf("Resolve(%q) = %q, %v; want an absolute path", p, got, err)
