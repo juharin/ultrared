@@ -29,8 +29,11 @@
 //
 // A bash command is split at ;, &, &&, ||, | and newlines, and it is allowed
 // only if every part is. Things rules can't vet keep it from being allowed:
-// command substitution, redirects other than to /dev/null or between output
-// streams, subshells, variable assignments and a variable as the command.
+// command substitution, variable expansion ($x, ${x}, $1), redirects other
+// than to /dev/null or between output streams, subshells, variable
+// assignments and a variable as the command. A word the shell expands ($x,
+// a glob, a brace) may become any words; if the command could then match a
+// deny rule, it asks, and -yolo doesn't turn that ask into an allow.
 // The commands inside $(...), backticks, <(...) and subshells are split out
 // as parts too, so deny rules see them.
 //
@@ -62,6 +65,7 @@ const (
 type Decision struct {
 	Action Action
 	Reason string
+	firm   bool // an ask that -yolo must not turn into an allow
 }
 
 type Rule struct {
@@ -150,8 +154,8 @@ func parseRule(action Action, s string, tools []string) (Rule, error) {
 // Decide applies the rules to one tool call.
 func (p *Policy) Decide(tool string, input json.RawMessage) Decision {
 	d := p.decide(tool, input)
-	if d.Action == Ask && p.Yolo {
-		return Decision{Allow, d.Reason + "; allowed by -yolo"}
+	if d.Action == Ask && p.Yolo && !d.firm {
+		return Decision{Action: Allow, Reason: d.Reason + "; allowed by -yolo"}
 	}
 	return d
 }
@@ -162,7 +166,7 @@ func (p *Policy) decide(tool string, input json.RawMessage) Decision {
 		Path    *string `json:"path"`
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
-		return Decision{Ask, "the tool input is not valid JSON"}
+		return Decision{Action: Ask, Reason: "the tool input is not valid JSON"}
 	}
 	switch {
 	case tool == "bash" && in.Command != nil:
@@ -181,7 +185,7 @@ func (p *Policy) decidePath(tool, written string) Decision {
 	}
 	real, err := p.Resolve(written)
 	if err != nil {
-		return stricter(d, Decision{Ask, "can't tell where " + written + " leads: " + err.Error()})
+		return stricter(d, Decision{Action: Ask, Reason: "can't tell where " + written + " leads: " + err.Error()})
 	}
 	if real == written {
 		return d
@@ -204,9 +208,9 @@ func stricter(a, b Decision) Decision {
 // and either has no pattern or whose pattern matches.
 func (p *Policy) decideMatch(tool string, match func(Rule) bool) Decision {
 	if r, ok := p.first(tool, match); ok {
-		return Decision{r.Action, r.String()}
+		return Decision{Action: r.Action, Reason: r.String()}
 	}
-	return Decision{Ask, "no rule matches"}
+	return Decision{Action: Ask, Reason: "no rule matches"}
 }
 
 func (p *Policy) first(tool string, match func(Rule) bool) (Rule, bool) {
@@ -225,18 +229,30 @@ func (p *Policy) decideBash(command string) Decision {
 	// allow without a pattern also covers what rules can't check.
 	bare, hasBare := p.first("bash", func(Rule) bool { return false })
 	if hasBare && bare.Action == Deny {
-		return Decision{Deny, bare.String()}
+		return Decision{Action: Deny, Reason: bare.String()}
 	}
 	parts, problem := splitCommand(command)
 	var allowedBy []string
-	ask := ""
+	ask, maybeDenied := "", ""
 	for _, words := range parts {
-		r, ok := p.first("bash", func(r Rule) bool { return matchWords(strings.Fields(r.Pattern), words) })
+		values := make([]string, len(words))
+		for i, w := range words {
+			values[i] = w.value
+		}
+		r, ok := p.first("bash", func(r Rule) bool { return matchWords(strings.Fields(r.Pattern), values) })
+		if !ok || r.Action != Deny {
+			// Expanded, could it be denied? Then nothing may allow it.
+			if d, could := p.first("bash", func(r Rule) bool {
+				return r.Action == Deny && r.Pattern != "" && matchExpanded(strings.Fields(r.Pattern), words)
+			}); could && d.Action == Deny {
+				maybeDenied = cmp(maybeDenied, strings.Join(values, " ")+" could expand to match "+d.String())
+			}
+		}
 		switch {
 		case !ok:
-			ask = cmp(ask, "no rule matches "+strings.Join(words, " "))
+			ask = cmp(ask, "no rule matches "+strings.Join(values, " "))
 		case r.Action == Deny:
-			return Decision{Deny, r.String()}
+			return Decision{Action: Deny, Reason: r.String()}
 		case r.Action == Ask:
 			ask = cmp(ask, r.String())
 		default:
@@ -246,16 +262,18 @@ func (p *Policy) decideBash(command string) Decision {
 		}
 	}
 	switch {
+	case maybeDenied != "":
+		return Decision{Action: Ask, Reason: maybeDenied, firm: true}
 	case problem != "" && ask == "" && hasBare && bare.Action == Allow:
-		return Decision{Allow, bare.String()}
+		return Decision{Action: Allow, Reason: bare.String()}
 	case problem != "":
-		return Decision{Ask, problem + ", which rules can't check"}
+		return Decision{Action: Ask, Reason: problem + ", which rules can't check"}
 	case ask != "":
-		return Decision{Ask, ask}
+		return Decision{Action: Ask, Reason: ask}
 	case len(allowedBy) == 0:
-		return Decision{Ask, "empty command"}
+		return Decision{Action: Ask, Reason: "empty command"}
 	}
-	return Decision{Allow, strings.Join(allowedBy, ", ")}
+	return Decision{Action: Allow, Reason: strings.Join(allowedBy, ", ")}
 }
 
 // cmp keeps the first reason.
@@ -279,6 +297,28 @@ func matchWords(pattern, words []string) bool {
 		}
 	}
 	return len(words) == len(pattern)
+}
+
+// matchExpanded is matchWords for deny rules: it asks whether the command
+// could match once the shell has expanded it. A word the shell expands ($x,
+// a glob, a brace) may become no words or several, so it stands for any
+// number of pattern words.
+func matchExpanded(pattern []string, words []shellWord) bool {
+	if len(pattern) == 1 && pattern[0] == "*" {
+		return true
+	}
+	if len(words) == 0 {
+		return len(pattern) == 0
+	}
+	if words[0].wild {
+		for k := 0; k <= len(pattern); k++ {
+			if matchExpanded(pattern[k:], words[1:]) {
+				return true
+			}
+		}
+		return false
+	}
+	return len(pattern) > 0 && globWord(pattern[0], words[0].value) && matchExpanded(pattern[1:], words[1:])
 }
 
 // globWord matches s against p, where `*` matches any run of characters.

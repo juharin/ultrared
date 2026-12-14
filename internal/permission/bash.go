@@ -3,6 +3,7 @@ package permission
 import (
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // word is one shell word: its value after quotes and escapes are removed, and
@@ -10,6 +11,21 @@ import (
 type word struct {
 	value, raw string
 	redirect   bool // has an unquoted < or >
+	wild       bool // the shell expands it: $..., a glob or a brace, so it may become any words
+	brace      bool // has an unquoted {, which may start a brace expansion
+}
+
+// shellWord is a word of a split command: its text, and whether the shell
+// will expand it into something else.
+type shellWord struct {
+	value string
+	wild  bool
+}
+
+// expansionStart reports whether r, after a $, starts an expansion: $x,
+// ${x}, $1, $@ and the like. A $ before anything else is just a character.
+func expansionStart(r rune) bool {
+	return r == '_' || r == '{' || unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("@*#?$!-", r)
 }
 
 // splitCommand splits a shell command into simple commands, each a list of
@@ -19,7 +35,7 @@ type word struct {
 // parts of their own, so rules see them. problem names the first thing in
 // the command that rules can't vet (see the package comment); the parts are
 // still returned, so deny rules can be checked against them.
-func splitCommand(cmd string) (parts [][]string, problem string) {
+func splitCommand(cmd string) (parts [][]shellWord, problem string) {
 	var (
 		cur   word
 		inCur bool // cur has started, even if empty ("" is a word)
@@ -31,6 +47,9 @@ func splitCommand(cmd string) (parts [][]string, problem string) {
 		}
 	}
 	endWord := func() {
+		if cur.brace && strings.Contains(cur.raw, "}") && (strings.Contains(cur.raw, ",") || strings.Contains(cur.raw, "..")) {
+			cur.wild = true // {a,b} or {1..3}
+		}
 		if inCur {
 			words = append(words, cur)
 		}
@@ -65,6 +84,23 @@ func splitCommand(cmd string) (parts [][]string, problem string) {
 	substitution := func(start, from, end int) []rune {
 		flag("command substitution")
 		return nested(start, from, end)
+	}
+	// arithmetic handles $((...)) starting at rs[start] and closed at
+	// rs[end]. It yields a number, so the word doesn't become other words,
+	// unless a command substitution inside it runs something; that is split
+	// out like any other.
+	arithmetic := func(start, end int) string {
+		flag("arithmetic expansion")
+		inner := string(rs[min(start+3, len(rs)):max(min(end-1, len(rs)), min(start+3, len(rs)))])
+		if strings.Contains(inner, "$(") || strings.Contains(inner, "`") {
+			cur.wild = true
+			sub, _ := splitCommand("echo " + inner)
+			parts = append(parts, sub...)
+		}
+		if end >= len(rs) {
+			flag("an unclosed substitution or subshell")
+		}
+		return string(rs[start:min(end+1, len(rs))])
 	}
 
 	for i := 0; i < len(rs); i++ {
@@ -112,14 +148,25 @@ func splitCommand(cmd string) (parts [][]string, problem string) {
 					end := closingBacktick(rs, j)
 					text := substitution(j, j+1, end)
 					raw, value = append(raw, text...), append(value, text...)
+					cur.wild = true
+					j = min(end, len(rs)-1)
+					continue
+				case rs[j] == '$' && j+2 < len(rs) && rs[j+1] == '(' && rs[j+2] == '(':
+					end := closing(rs, j+1)
+					text := []rune(arithmetic(j, end))
+					raw, value = append(raw, text...), append(value, text...)
 					j = min(end, len(rs)-1)
 					continue
 				case rs[j] == '$' && j+1 < len(rs) && rs[j+1] == '(':
 					end := closing(rs, j+1)
 					text := substitution(j, j+2, end)
 					raw, value = append(raw, text...), append(value, text...)
+					cur.wild = true
 					j = min(end, len(rs)-1)
 					continue
+				case rs[j] == '$' && j+1 < len(rs) && expansionStart(rs[j+1]):
+					flag("a variable expansion")
+					cur.wild = true
 				}
 				raw, value = append(raw, rs[j]), append(value, rs[j])
 			}
@@ -134,22 +181,40 @@ func splitCommand(cmd string) (parts [][]string, problem string) {
 			end := closingBacktick(rs, i)
 			text := string(substitution(i, i+1, end))
 			add(text, text)
+			cur.wild = true
 			i = end
 		case '$':
-			if next != '(' {
+			switch {
+			case next == '(' && i+2 < len(rs) && rs[i+2] == '(':
+				end := closing(rs, i+1)
+				text := arithmetic(i, end)
+				add(text, text)
+				i = end
+			case next == '(':
+				end := closing(rs, i+1)
+				text := string(substitution(i, i+2, end))
+				add(text, text)
+				cur.wild = true
+				i = end
+			case expansionStart(next):
+				flag("a variable expansion")
 				add("$", "$")
-				break
+				cur.wild = true
+			default:
+				add("$", "$")
 			}
-			end := closing(rs, i+1)
-			text := string(substitution(i, i+2, end))
-			add(text, text)
-			i = end
 		case '(':
 			flag("a subshell")
 			end := closing(rs, i)
-			text := string(nested(i, i+1, end))
+			text := string(nested(i, i+1, end)) // its commands are checked as parts
 			add(text, text)
 			i = end
+		case '*', '?', '[': // globs: expanded, but harmless in arguments
+			add(string(c), string(c))
+			cur.wild = true
+		case '{':
+			add("{", "{")
+			cur.brace = true
 		case ')':
 			flag("a subshell")
 			add(")", ")")
@@ -163,6 +228,7 @@ func splitCommand(cmd string) (parts [][]string, problem string) {
 			end := closing(rs, i+1)
 			text := string(nested(i, i+2, end))
 			add(text, text)
+			cur.wild = true
 			i = end
 		default:
 			add(string(c), string(c))
@@ -224,8 +290,8 @@ var (
 
 // finishPart checks one simple command's words, drops harmless redirects and
 // returns the values of the rest.
-func finishPart(words []word, flag func(string)) []string {
-	var out []string
+func finishPart(words []word, flag func(string)) []shellWord {
+	var out []shellWord
 	for i := 0; i < len(words); i++ {
 		w := words[i]
 		if w.redirect {
@@ -246,7 +312,7 @@ func finishPart(words []word, flag func(string)) []string {
 				flag("a variable as the command")
 			}
 		}
-		out = append(out, w.value)
+		out = append(out, shellWord{w.value, w.wild})
 	}
 	return out
 }

@@ -25,23 +25,34 @@ func (l *Local) Resolve(_ context.Context, p string) (string, error) {
 		full = root + string(filepath.Separator) + p
 	}
 	// The longest part that exists is resolved; the rest is kept as written.
+	// Parts are cut off as text: filepath.Dir would clean "link/.." away,
+	// and the kernel follows the link before it applies "..".
 	existing, rest := full, ""
 	for {
 		if _, err := os.Lstat(existing); err == nil {
 			break
 		}
-		parent := filepath.Dir(existing)
+		i := strings.LastIndexAny(existing, string(filepath.Separator)+"/")
+		if i < 0 {
+			return "", fmt.Errorf("resolve %s: nothing in it exists", p)
+		}
+		parent := existing[:i]
+		if parent == "" || strings.HasSuffix(parent, ":") { // the root: / or C:\
+			parent += string(filepath.Separator)
+		}
 		if parent == existing {
 			return "", fmt.Errorf("resolve %s: nothing in it exists", p)
 		}
-		rest = filepath.Join(filepath.Base(existing), rest)
+		rest = existing[i+1:] + string(filepath.Separator) + rest
 		existing = parent
 	}
 	real, err := filepath.EvalSymlinks(existing)
 	if err != nil {
 		return "", err
 	}
-	real = filepath.Clean(filepath.Join(real, rest))
+	// The parts that don't exist yet are directories mkdir will make, so
+	// ".." among them is plain text.
+	real = filepath.Clean(real + string(filepath.Separator) + rest)
 	rel, err := filepath.Rel(root, real)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return filepath.ToSlash(real), nil
