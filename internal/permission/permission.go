@@ -19,6 +19,8 @@
 //     them. Relative patterns match only paths inside the workspace, so a
 //     path with ".." that leaves it, or an absolute one, never matches
 //     "src/**"; an absolute pattern like "/tmp/**" matches absolute paths.
+//     A path with a backslash or a colon matches no pattern (on Windows it
+//     could be absolute or leave the workspace), so it asks.
 //
 // Deny beats ask, and ask beats allow. A call no rule matches is asked
 // about. One rule is always there: read_file inside the workspace is allowed.
@@ -268,7 +270,10 @@ func globWord(p, s string) bool {
 // matchPath matches a tool's path against a path pattern (see the package
 // comment). A relative path that leaves the workspace never matches.
 func matchPath(pattern, p string) bool {
-	if p == "" {
+	// On Windows, \ separates directories and C: names a drive, so such a
+	// path may be absolute or leave the workspace even though it looks
+	// relative here. It matches no pattern, so it asks, on every OS.
+	if p == "" || strings.ContainsAny(p, `\:`) {
 		return false
 	}
 	p = path.Clean(p)
