@@ -203,6 +203,19 @@ func splitCommand(cmd string) (parts [][]shellWord, problem string) {
 				add(text, text)
 				cur.wild = true
 				i = end
+			case next == '\'':
+				end, value, wild := ansiC(rs, i+1)
+				if end == len(rs) {
+					flag("an unclosed quote")
+				}
+				if wild {
+					flag("an ANSI-C escape")
+					cur.wild = true
+				}
+				add(string(rs[i+1:min(end+1, len(rs))]), value) // raw without $: no expansion
+				i = end
+			case next == '"':
+				// $"..." is "..." translated to the locale: the " comes next.
 			case expansionStart(next):
 				flag("a variable expansion")
 				add("$", "$")
@@ -245,6 +258,31 @@ func splitCommand(cmd string) (parts [][]shellWord, problem string) {
 	return parts, problem
 }
 
+// ansiC reads the $'...' quote whose ' is at rs[open], returning the index
+// of the closing ' (or len(rs)) and the quoted text with its escapes
+// decoded. Escapes that build a character from a code (\x70, \160, \u0070,
+// \cA) aren't decoded: wild is then true, as the text may be anything.
+func ansiC(rs []rune, open int) (end int, value string, wild bool) {
+	simple := map[rune]rune{'a': '\a', 'b': '\b', 'e': 0x1b, 'E': 0x1b, 'f': '\f', 'n': '\n',
+		'r': '\r', 't': '\t', 'v': '\v', '\\': '\\', '\'': '\'', '"': '"', '?': '?'}
+	var out []rune
+	j := open + 1
+	for ; j < len(rs) && rs[j] != '\''; j++ {
+		if rs[j] != '\\' || j+1 >= len(rs) {
+			out = append(out, rs[j])
+			continue
+		}
+		j++
+		if r, ok := simple[rs[j]]; ok {
+			out = append(out, r)
+		} else {
+			out = append(out, '\\', rs[j])
+			wild = true
+		}
+	}
+	return j, string(out), wild
+}
+
 // closing returns the index of the ) that closes the ( at rs[open], skipping
 // quoted text, escapes and backticks, or len(rs) if nothing closes it.
 func closing(rs []rune, open int) int {
@@ -254,7 +292,11 @@ func closing(rs []rune, open int) int {
 		case '\\':
 			j++
 		case '\'':
+			ansiC := j > 0 && rs[j-1] == '$' // $'...' has escapes, like \'
 			for j++; j < len(rs) && rs[j] != '\''; j++ {
+				if ansiC && rs[j] == '\\' {
+					j++
+				}
 			}
 		case '"', '`':
 			q := rs[j]
