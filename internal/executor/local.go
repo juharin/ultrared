@@ -30,7 +30,11 @@ func (l *Local) abs(p string) string {
 	if filepath.IsAbs(p) {
 		return p
 	}
-	return l.Root + string(filepath.Separator) + p
+	root := l.Root
+	if root == "" { // the current directory, as for Run and Resolve
+		root = "."
+	}
+	return root + string(filepath.Separator) + p
 }
 
 func (l *Local) ReadFile(_ context.Context, p string) ([]byte, error) {

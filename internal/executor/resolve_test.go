@@ -130,3 +130,27 @@ func TestDockerResolve(t *testing.T) {
 		}
 	}
 }
+
+// With an empty Root, every Local method works in the current directory:
+// the files the tools touch are the ones Resolve reports.
+func TestLocalEmptyRoot(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	l := &Local{}
+	ctx := context.Background()
+	if err := l.WriteFile(ctx, "notes.txt", []byte("hi\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "notes.txt")); err != nil {
+		t.Fatalf("notes.txt not written to the current directory: %v", err)
+	}
+	if b, err := l.ReadFile(ctx, "notes.txt"); err != nil || string(b) != "hi\n" {
+		t.Fatalf("ReadFile = %q, %v", b, err)
+	}
+	if got, err := l.Resolve(ctx, "notes.txt"); err != nil || got != "notes.txt" {
+		t.Fatalf("Resolve = %q, %v", got, err)
+	}
+	if out, _, err := l.Run(ctx, "cat notes.txt"); err != nil || out != "hi\n" {
+		t.Fatalf("Run = %q, %v", out, err)
+	}
+}
