@@ -235,6 +235,10 @@ func TestParseErrors(t *testing.T) {
 		{`{"alow": ["bash"]}`, "alow"},
 		{`{"allow": ["edit_file(src/[)"]}`, "pattern"},
 		{`not json`, "invalid"},
+		{"{\"allow\": [\"bash\"]}\n{\"deny\": [\"bash(git push *)\"]}", "after the rules"},
+		{`{"allow": ["bash"]} x`, "after the rules"},
+		{`{"allow": ["bash"]}]`, "after the rules"},
+		{``, "invalid"},
 	} {
 		_, err := Parse([]byte(tc.file), knownTools)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
