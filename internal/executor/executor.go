@@ -15,6 +15,11 @@ type Executor interface {
 	Run(ctx context.Context, command string) (stdout string, exitCode int, err error)
 	ReadFile(ctx context.Context, path string) ([]byte, error)
 	WriteFile(ctx context.Context, path string, data []byte) error
+	// Resolve tells where path really leads, following symlinks, as the
+	// tools would see it: relative to the workspace (slash-separated, "."
+	// for the root) if it stays inside, absolute if it leaves. Parts that
+	// don't exist yet are kept as written. It changes nothing.
+	Resolve(ctx context.Context, path string) (string, error)
 	Close() error
 }
 

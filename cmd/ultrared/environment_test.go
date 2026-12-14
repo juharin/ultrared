@@ -18,8 +18,9 @@ func (e imageExecutor) ReadFile(_ context.Context, p string) ([]byte, error) {
 	}
 	return nil, errors.New("cat: " + p + ": No such file or directory")
 }
-func (e imageExecutor) WriteFile(context.Context, string, []byte) error { return nil }
-func (e imageExecutor) Close() error                                    { return nil }
+func (e imageExecutor) WriteFile(context.Context, string, []byte) error     { return nil }
+func (e imageExecutor) Resolve(_ context.Context, p string) (string, error) { return p, nil }
+func (e imageExecutor) Close() error                                        { return nil }
 
 func TestDescribeEnvironment(t *testing.T) {
 	for _, tc := range []struct {

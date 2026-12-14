@@ -122,6 +122,9 @@ func main() {
 	}
 
 	ag.Exec = ex
+	// Path rules also check where a path really leads, in the executor's
+	// filesystem, so a symlink can't carry an allowed path elsewhere.
+	policy.Resolve = func(p string) (string, error) { return ex.Resolve(ctx, p) }
 	ag.Environment = describeEnvironment(ctx, ex, *image != "", *network)
 
 	// The CLI is a client of the agent's event stream: it logs the session's
