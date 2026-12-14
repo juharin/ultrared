@@ -60,10 +60,34 @@ go install ./cmd/ultrared                                             # install 
 | `-docker IMAGE` | (none) | Run tools in a container from IMAGE. Use an image that has your toolchain |
 | `-net` | off | Give the container network access |
 | `-runtime` | (none) | Container runtime, e.g. `runsc` (gVisor). **Linux hosts only; not available on macOS** |
-| `-yolo` | off | Don't ask before `bash` / `write_file` / `edit_file` |
+| `-permissions FILE` | see below | Permission rules file. Without it, `<user config dir>/ultrared/permissions.json` is used if it exists |
+| `-yolo` | off | Run every tool call without asking, unless a deny rule refuses it |
 | `-model` | Sonnet 5.5 | Model id, e.g. `claude-opus-5-5` (see `internal/agent/config.go`) |
 | `-sessions DIR` | (none) | Keep each session's event log in DIR as `<id>.jsonl`, one JSON event per line (see `internal/session/`) |
 | `-resume ID` | (none) | Continue session ID from its log in `-sessions DIR`: the conversation is rebuilt from the events, and new events are appended to the same log |
+
+## Permission rules
+
+Rules decide which tool calls run without asking, which ask first, and which are refused. Without a rules file, `read_file` inside the workspace runs and everything else asks. Start from the example:
+
+```sh
+mkdir -p ~/Library/Application\ Support/ultrared        # macOS; ~/.config/ultrared on Linux
+cp permissions.example.json ~/Library/Application\ Support/ultrared/permissions.json
+```
+
+```json
+{
+  "allow": ["bash(go test *)", "bash(ls *)", "edit_file(src/**)"],
+  "ask":   ["bash(go test -exec *)"],
+  "deny":  ["bash(git push *)"]
+}
+```
+
+- A rule is a tool name (every call) or `tool(pattern)`. For `bash` the pattern is matched word by word: `*` inside a word matches any characters, and a last word `*` matches any further words, so `go test *` matches `go test ./...`, but `git status` matches only `git status`. For the file tools it's a path glob: `*` stays in one directory, `**` spans many, and a relative pattern never matches a path outside the workspace.
+- Deny beats ask, and ask beats allow. A refused call doesn't run; the model gets an error naming the rule. When a call asks, the prompt says why (the rule, "no rule matches", or what couldn't be checked).
+- A bash command is split at `;`, `&&`, `||`, `|`, `&` and newlines, and runs without asking only if every part is allowed. Command substitution, redirects (other than to `/dev/null` or `2>&1`), subshells and variable assignments always ask, unless a bare `bash` rule allows everything.
+- Rules reduce prompts; they are not the security boundary. `go test` and `npm test` run code the agent wrote, and allowing an interpreter (`sh *`, `node *`, `xargs *`) allows anything. The sandbox is what limits the damage.
+- The rules file may not be inside the workspace, where the agent could rewrite it. With tools on the host (no `-docker`), nothing stops the agent from editing the file elsewhere.
 
 **macOS notes:**
 - Docker Desktop runs containers inside a Linux VM, so bind-mounted file I/O and `docker exec` are slower than on Linux. That is fine for learning.
@@ -81,7 +105,9 @@ internal/agent/        the loop ("brain"): infer → run tools → feed results 
 internal/tools/        bash, read_file, write_file, edit_file (+ GenerateSchema with Required)
 internal/executor/     Executor interface ("hands"): Local, Docker
 internal/session/      session events (the only way the loop talks to clients) and the per-session event log
-sandbox/Dockerfile     the image tools run in (Go, git, ripgrep)
+internal/permission/   permission rules: allow / ask / deny a tool call, bash command splitting
+sandbox/Dockerfile     the image tools run in (Go, Node.js LTS, git, ripgrep)
+permissions.example.json  an example rules file to copy to your config dir
 Taskfile.yml           dev tasks (`task` lists them)
 .env.example           settings for `task run`; copy to .env
 .github/               CI and Codex review workflows, Dependabot

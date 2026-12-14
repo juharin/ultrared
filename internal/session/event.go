@@ -19,7 +19,7 @@ const (
 	ModelResponse     Type = "model_response"     // StopReason, Usage: the model answered; its content follows as assistant_text and tool_call
 	AssistantText     Type = "assistant_text"     // Text: a text block from the model
 	ToolCall          Type = "tool_call"          // ToolUseID, Tool, Input: the model asked to run a tool
-	ApprovalRequested Type = "approval_requested" // ToolUseID, Tool, Input: the loop waits until a client answers
+	ApprovalRequested Type = "approval_requested" // ToolUseID, Tool, Input, Reason: the loop waits until a client answers
 	ApprovalResolved  Type = "approval_resolved"  // ToolUseID, Approved
 	ToolResult        Type = "tool_result"        // ToolUseID, Tool, Output, IsError
 	TurnDone          Type = "turn_done"          // Error: set if the turn failed or was interrupted
@@ -55,6 +55,7 @@ type Event struct {
 	Output    string          `json:"output,omitempty"`
 	IsError   bool            `json:"is_error,omitempty"`
 	Approved  *bool           `json:"approved,omitempty"` // a pointer, so that "denied" (false) is still sent
+	Reason    string          `json:"reason,omitempty"`   // approval_requested: why it isn't allowed outright, e.g. "no rule matches"
 	Error     string          `json:"error,omitempty"`
 
 	StopReason string `json:"stop_reason,omitempty"` // why the model stopped: end_turn, tool_use, max_tokens, …

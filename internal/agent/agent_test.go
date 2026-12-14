@@ -24,6 +24,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/juharin/ultrared/internal/executor"
+	"github.com/juharin/ultrared/internal/permission"
 	"github.com/juharin/ultrared/internal/session"
 	"github.com/juharin/ultrared/internal/tools"
 )
@@ -262,12 +263,17 @@ func TestEventSequence(t *testing.T) {
 }
 
 // approveEdits asks for approval for edit_file only, so the bash step runs freely.
-func approveEdits(tool string, _ json.RawMessage) bool { return tool == "edit_file" }
+func approveEdits(tool string, _ json.RawMessage) permission.Decision {
+	if tool == "edit_file" {
+		return permission.Decision{Action: permission.Ask, Reason: "edits need approval"}
+	}
+	return permission.Decision{Action: permission.Allow, Reason: "test"}
+}
 
 func TestApprovalAllowed(t *testing.T) {
 	dir := workspace(t)
 	a := newAgent(fakeAnthropic(t, "x = 2"), &executor.Local{Root: dir})
-	a.NeedsApproval = approveEdits
+	a.Permit = approveEdits
 	var events []session.Event
 	a.Emit = func(e session.Event) {
 		events = append(events, e)
@@ -290,21 +296,21 @@ func TestApprovalAllowed(t *testing.T) {
 	if iReq < 0 || iRes < 0 || !(iReq < iRes && iRes < iResult) {
 		t.Fatalf("want approval_requested < approval_resolved < tool_result, got %v", typesOf(events))
 	}
-	if req.Tool != "edit_file" || len(req.Input) == 0 {
+	if req.Tool != "edit_file" || len(req.Input) == 0 || req.Reason != "edits need approval" {
 		t.Errorf("approval_requested = %+v", req)
 	}
 	if res.Approved == nil || !*res.Approved {
 		t.Errorf("approval_resolved = %+v, want approved", res)
 	}
 	if _, i := find(events, session.ApprovalRequested, "t2"); i >= 0 {
-		t.Errorf("bash asked for approval, but NeedsApproval said no")
+		t.Errorf("bash asked for approval, but Permit allowed it")
 	}
 }
 
 func TestApprovalDenied(t *testing.T) {
 	dir := workspace(t)
 	a := newAgent(fakeAnthropic(t, "x = 1"), &executor.Local{Root: dir})
-	a.NeedsApproval = approveEdits
+	a.Permit = approveEdits
 	var events []session.Event
 	a.Emit = func(e session.Event) {
 		events = append(events, e)
@@ -332,7 +338,7 @@ func TestApprovalDenied(t *testing.T) {
 func TestApprovalFromAnotherGoroutine(t *testing.T) {
 	dir := workspace(t)
 	a := newAgent(fakeAnthropic(t, "x = 2"), &executor.Local{Root: dir})
-	a.NeedsApproval = approveEdits
+	a.Permit = approveEdits
 	requests := make(chan session.Event, 1)
 	a.Emit = func(e session.Event) {
 		if e.Type == session.ApprovalRequested {
@@ -361,7 +367,7 @@ func TestApprovalFromAnotherGoroutine(t *testing.T) {
 func TestInterruptWhileWaitingForApproval(t *testing.T) {
 	dir := workspace(t)
 	a := newAgent(fakeAnthropic(t, "x = 1"), &executor.Local{Root: dir})
-	a.NeedsApproval = approveEdits
+	a.Permit = approveEdits
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var events []session.Event
@@ -387,6 +393,35 @@ func TestInterruptWhileWaitingForApproval(t *testing.T) {
 	}
 	if err := a.Resolve("t1", true); err == nil {
 		t.Errorf("late Resolve succeeded; want an error")
+	}
+}
+
+// A denied tool call never runs and nobody is asked; the model is told why.
+func TestPermitDeny(t *testing.T) {
+	dir := workspace(t)
+	a := newAgent(fakeAnthropic(t, "x = 1"), &executor.Local{Root: dir})
+	a.Permit = func(tool string, _ json.RawMessage) permission.Decision {
+		if tool == "edit_file" {
+			return permission.Decision{Action: permission.Deny, Reason: "deny edit_file(*.txt)"}
+		}
+		return permission.Decision{Action: permission.Allow, Reason: "test"}
+	}
+	var events []session.Event
+	a.Emit = func(e session.Event) { events = append(events, e) }
+	if err := a.Send(context.Background(), "set x to 2"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fileA(t, dir); got != "x = 1" {
+		t.Fatalf("denied edit ran, got %q", got)
+	}
+	for _, typ := range []session.Type{session.ApprovalRequested, session.ApprovalResolved} {
+		if _, i := find(events, typ, "t1"); i >= 0 {
+			t.Errorf("got %s for a denied call", typ)
+		}
+	}
+	out, _ := find(events, session.ToolResult, "t1")
+	if !out.IsError || !strings.Contains(out.Output, "deny edit_file(*.txt)") {
+		t.Errorf("tool_result t1 = %+v, want an error naming the rule", out)
 	}
 }
 

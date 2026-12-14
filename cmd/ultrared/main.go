@@ -34,7 +34,8 @@ func main() {
 	image := flag.String("docker", "", "run tools in a container from this image (empty = run on host)")
 	runtime := flag.String("runtime", "", "container runtime, e.g. runsc for gVisor")
 	network := flag.Bool("net", false, "give the container network access")
-	yolo := flag.Bool("yolo", false, "do not ask before bash/write/edit")
+	yolo := flag.Bool("yolo", false, "allow every tool call that no deny rule refuses, without asking")
+	permFile := flag.String("permissions", "", "permission rules file (default: <user config dir>/ultrared/permissions.json, if it exists)")
 	model := flag.String("model", string(agent.DefaultModel), "model id")
 	sessionsDir := flag.String("sessions", "", "keep each session's event log in this directory, as <id>.jsonl")
 	resume := flag.String("resume", "", "continue the session with this id (needs -sessions)")
@@ -51,6 +52,23 @@ func main() {
 		Client: &client, Model: anthropic.Model(*model),
 		Tools: tools.All(), MaxTurns: 60, SessionID: newSessionID(),
 	}
+
+	// Permission rules, read before anything is set up, so a bad rules file
+	// can't leak a container.
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		fail(err)
+	}
+	var toolNames []string
+	for _, t := range ag.Tools {
+		toolNames = append(toolNames, t.Name)
+	}
+	policy, rulesDesc, err := loadPolicy(*permFile, configDir, *dir, toolNames)
+	if err != nil {
+		fail(err)
+	}
+	policy.Yolo = *yolo
+	ag.Permit = policy.Decide
 
 	// The event log: one JSON event per line, the same events any client sees.
 	// Set up, and a resumed session restored, before the container starts, so
@@ -89,6 +107,10 @@ func main() {
 	} else {
 		fmt.Println("WARNING: tools run directly on this machine. Use -docker for isolation.")
 	}
+	fmt.Println("permission rules:", rulesDesc)
+	if *yolo {
+		fmt.Println("-yolo: tool calls run without asking, unless a deny rule refuses them")
+	}
 
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 1<<20), 1<<20)
@@ -101,9 +123,6 @@ func main() {
 
 	ag.Exec = ex
 	ag.Environment = describeEnvironment(ctx, ex, *image != "", *network)
-	if !*yolo {
-		ag.NeedsApproval = func(name string, _ json.RawMessage) bool { return name != "read_file" }
-	}
 
 	// The CLI is a client of the agent's event stream: it logs the session's
 	// events (not the ephemeral text_delta previews) and renders them,
@@ -134,7 +153,7 @@ func main() {
 		}
 		if e.Type == session.ApprovalRequested {
 			// The tool_call line just above shows the input.
-			fmt.Printf("  \033[31mallow\033[0m %s? [y/N] ", e.Tool)
+			fmt.Printf("  \033[31mallow\033[0m %s? \033[90m(%s)\033[0m [y/N] ", e.Tool, e.Reason)
 			ans, _ := readLine()
 			ag.Resolve(e.ToolUseID, strings.TrimSpace(strings.ToLower(ans)) == "y")
 		}
