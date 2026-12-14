@@ -288,10 +288,20 @@ var (
 	redirectOnly     = regexp.MustCompile(`^(&|[0-9]*)>>?$`)
 )
 
+// keywords are shell words that may come before a command without being
+// it: compound-command keywords, and prefixes that just run the command
+// after them. finishPart drops them, so rules see that command.
+var keywords = map[string]bool{
+	"if": true, "then": true, "elif": true, "else": true, "fi": true,
+	"while": true, "until": true, "do": true, "done": true,
+	"!": true, "{": true, "}": true, "esac": true,
+	"time": true, "coproc": true, "exec": true, "command": true, "builtin": true, "nohup": true,
+}
+
 // finishPart checks one simple command's words, drops harmless redirects and
-// returns the values of the rest.
+// leading shell keywords, and returns the rest.
 func finishPart(words []word, flag func(string)) []shellWord {
-	var out []shellWord
+	var kept []word
 	for i := 0; i < len(words); i++ {
 		w := words[i]
 		if w.redirect {
@@ -304,6 +314,28 @@ func finishPart(words []word, flag func(string)) []shellWord {
 			}
 			flag("a redirect")
 		}
+		kept = append(kept, w)
+	}
+	// A keyword counts only as written plainly: "if" quoted is a command.
+	for len(kept) > 0 && kept[0].raw == kept[0].value && keywords[kept[0].value] {
+		kept = kept[1:]
+	}
+	if len(kept) > 0 && kept[0].raw == kept[0].value {
+		switch kept[0].value {
+		case "for", "select":
+			// A loop header runs nothing itself; any $(...) in it is
+			// already a part of its own, and the body follows "do".
+			return nil
+		case "case":
+			// Its patterns and commands share parts in ways this split
+			// doesn't follow. A single expanding word stands for any
+			// command, so deny rules make it ask, even with -yolo.
+			flag("a case statement")
+			return []shellWord{{value: "case", wild: true}}
+		}
+	}
+	var out []shellWord
+	for _, w := range kept {
 		if len(out) == 0 {
 			if assignment.MatchString(w.raw) {
 				flag("a variable assignment")

@@ -77,7 +77,7 @@ func TestDecide(t *testing.T) {
 		{"bash", bash("ls >/dev/nullx"), Ask},
 		{"bash", bash("ls >&/tmp/x"), Ask},
 		{"bash", bash("ls 2>&1>out"), Ask},
-		{"bash", bash("{ ls; }"), Ask},
+		{"bash", bash("{ ls; }"), Allow}, // a group: the ls inside is what runs
 		{"bash", bash(`cat "a"'b'c`), Allow},
 		{"bash", bash(""), Ask},
 
@@ -319,7 +319,7 @@ func TestExpansions(t *testing.T) {
 		{"ls $1", Ask, Allow},
 		{"ls $@", Ask, Allow},
 		{"echo $((1 + 2))", Ask, Allow},
-		{"{ ls; }", Ask, Allow},
+		{"{ ls; }", Allow, Allow},
 		{"(ls)", Ask, Allow},
 		{"ls '$HOME'", Allow, Allow},
 		{`ls \$HOME`, Allow, Allow},
@@ -330,6 +330,47 @@ func TestExpansions(t *testing.T) {
 		{"git status", Allow, Allow},
 		{"git push", Deny, Deny},
 		{"git push $x", Deny, Deny},
+	} {
+		p.Yolo = false
+		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.want {
+			t.Errorf("%s: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.want)
+		}
+		p.Yolo = true
+		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.yolo {
+			t.Errorf("yolo %s: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.yolo)
+		}
+	}
+}
+
+// Shell keywords in front of a command don't hide it: the command behind
+// them is what rules see.
+func TestShellKeywords(t *testing.T) {
+	p := mustParse(t, `{"allow": ["bash(git *)", "bash(ls *)", "bash(cat *)"], "deny": ["bash(git push *)"]}`)
+	for _, tc := range []struct {
+		cmd        string
+		want, yolo Action
+	}{
+		{"if true; then git push origin main; fi", Deny, Deny},
+		{"if git push; then ls; fi", Deny, Deny},
+		{"if ! git push; then ls; fi", Deny, Deny},
+		{"if ls; then ls; elif ls; then git push; else ls; fi", Deny, Deny},
+		{"while true; do git push; done", Deny, Deny},
+		{"until false; do git push; done", Deny, Deny},
+		{"for i in 1 2; do git push; done", Deny, Deny},
+		{"for i in $(git push); do ls; done", Deny, Deny},
+		{"select x in a; do git push; done", Deny, Deny},
+		{"! git push", Deny, Deny},
+		{"{ git push; }", Deny, Deny},
+		{"time git push", Deny, Deny},
+		{"coproc git push", Deny, Deny},
+		{"exec git push", Deny, Deny},
+		{"command git push", Deny, Deny},
+		{"nohup git push", Deny, Deny},
+		{"case x in *) git push;; esac", Ask, Ask}, // not followed: asks, even with -yolo
+		{"if git status; then ls; fi", Allow, Allow},
+		{"for f in a b; do cat $f; done", Ask, Allow},
+		{"while ls; do git status; done", Allow, Allow},
+		{"if x=1; then ls; fi", Ask, Allow}, // the assignment behind if is still seen
 	} {
 		p.Yolo = false
 		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.want {
