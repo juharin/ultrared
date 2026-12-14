@@ -394,6 +394,16 @@ func TestShellKeywords(t *testing.T) {
 		{"nohup -- git push", Deny, Deny},
 		{"time -p ls", Allow, Allow},
 		{"command -v git", Allow, Allow}, // checked as git: harmless, it only prints a path
+		// ANSI-C ($'...') and locale ($"...") quoting are quotes too.
+		{"$'git' push origin main", Deny, Deny},
+		{"git $'push'", Deny, Deny},
+		{"git $'pu'sh", Deny, Deny},
+		{"git $\"push\"", Deny, Deny},
+		{"git $'it\\'s' push", Allow, Allow}, // \' doesn't end the quote: one word, "it's"
+		{"git $'\\x70ush'", Ask, Ask},        // \x70 is p: could be push, asks even with -yolo
+		{"git $'pu\\nsh'", Allow, Allow},     // a newline inside: not push
+		{"echo $(echo $'a\\')'; git push)", Deny, Deny},
+		{"ls $'a b'", Allow, Allow},
 		// A backslash-newline is a line continuation: the shell removes it.
 		{"git \\\npush origin main", Deny, Deny},
 		{"gi\\\nt push", Deny, Deny},
