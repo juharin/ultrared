@@ -115,6 +115,18 @@ func TestDecide(t *testing.T) {
 		{"write_file", file("docs/README.md"), Ask}, // * stays within one directory
 		{"write_file", file("/tmp/x/y"), Allow},     // absolute patterns match absolute paths
 
+		// Paths that Windows reads as absolute or as leaving the workspace
+		// (backslashes, drive letters, UNC) never match a pattern, on any OS.
+		{"write_file", file(`C:\Users\me\README.md`), Ask},
+		{"write_file", file(`C:/Users/me/README.md`), Ask},
+		{"write_file", file(`C:README.md`), Ask},
+		{"write_file", file(`..\outside\x.md`), Ask},
+		{"write_file", file(`\\server\share\x.md`), Ask},
+		{"write_file", file(`\x.md`), Ask},
+		{"edit_file", file(`src\a.go`), Ask},
+		{"read_file", file(`C:\secrets.txt`), Ask},
+		{"read_file", file(`..\..\secrets.txt`), Ask},
+
 		// Defaults: read_file inside the workspace is allowed, the rest asks.
 		{"read_file", file("go.mod"), Allow},
 		{"read_file", file("deep/er/x.go"), Allow},
