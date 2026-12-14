@@ -16,6 +16,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/juharin/ultrared/internal/executor"
+	"github.com/juharin/ultrared/internal/permission"
 	"github.com/juharin/ultrared/internal/session"
 	"github.com/juharin/ultrared/internal/tools"
 )
@@ -36,9 +37,11 @@ type Agent struct {
 	// Emit receives every event, in order, on the goroutine running Send.
 	// It may call Resolve. nil drops events.
 	Emit func(session.Event)
-	// NeedsApproval decides whether a tool call must be approved before it
-	// runs. nil means nothing needs approval.
-	NeedsApproval func(tool string, input json.RawMessage) bool
+	// Permit decides, before a tool call runs, whether it runs (Allow), must
+	// be approved by a client first (Ask), or is refused (Deny); the reason
+	// goes into approval_requested, or into the error result of a refused
+	// call. nil allows everything. permission.Policy.Decide is one.
+	Permit func(tool string, input json.RawMessage) permission.Decision
 
 	mu      sync.Mutex
 	seq     int64
@@ -111,10 +114,18 @@ func (a *Agent) runTool(ctx context.Context, step int64, id, name string, input 
 		if t.Name != name {
 			continue
 		}
-		if a.NeedsApproval != nil && a.NeedsApproval(name, input) {
-			if ok, why := a.awaitApproval(ctx, step, id, name, input); !ok {
+		d := permission.Decision{Action: permission.Allow}
+		if a.Permit != nil {
+			d = a.Permit(name, input)
+		}
+		switch d.Action {
+		case permission.Allow:
+		case permission.Ask:
+			if ok, why := a.awaitApproval(ctx, step, id, name, input, d.Reason); !ok {
 				return why, true
 			}
+		default:
+			return "ERROR: not allowed to run this (" + d.Reason + ")", true
 		}
 		out, err := t.Function(ctx, a.Exec, input)
 		if err != nil {
@@ -128,7 +139,7 @@ func (a *Agent) runTool(ctx context.Context, step int64, id, name string, input 
 // awaitApproval emits approval_requested and blocks until a client calls
 // Resolve or the turn is cancelled. It reports whether the tool may run and,
 // if not, why.
-func (a *Agent) awaitApproval(ctx context.Context, step int64, id, name string, input json.RawMessage) (bool, string) {
+func (a *Agent) awaitApproval(ctx context.Context, step int64, id, name string, input json.RawMessage, reason string) (bool, string) {
 	answer := make(chan bool, 1) // buffered: Resolve never blocks, even when called from inside Emit
 	a.mu.Lock()
 	if a.pending == nil {
@@ -137,7 +148,7 @@ func (a *Agent) awaitApproval(ctx context.Context, step int64, id, name string, 
 	a.pending[id] = answer
 	a.mu.Unlock()
 
-	a.emit(session.Event{Type: session.ApprovalRequested, Step: step, ToolUseID: id, Tool: name, Input: input})
+	a.emit(session.Event{Type: session.ApprovalRequested, Step: step, ToolUseID: id, Tool: name, Input: input, Reason: reason})
 
 	allow, why := false, "denied by user"
 	select {

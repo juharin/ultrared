@@ -1,0 +1,214 @@
+package permission
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+var knownTools = []string{"bash", "read_file", "write_file", "edit_file"}
+
+func mustParse(t *testing.T, file string) *Policy {
+	t.Helper()
+	p, err := Parse([]byte(file), knownTools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func bash(cmd string) json.RawMessage {
+	b, _ := json.Marshal(map[string]string{"command": cmd})
+	return b
+}
+
+func file(path string) json.RawMessage {
+	b, _ := json.Marshal(map[string]string{"path": path, "content": "x"})
+	return b
+}
+
+const rules = `{
+  "allow": ["bash(ls *)", "bash(cat *)", "bash(go test *)", "bash(git status)", "bash(cd *)",
+            "edit_file(src/**)", "write_file(*.md)", "write_file(/tmp/**)"],
+  "ask":   ["bash(go test -exec *)"],
+  "deny":  ["bash(git push *)", "bash(rm -rf *)", "edit_file(src/secret/**)"]
+}`
+
+func TestDecide(t *testing.T) {
+	p := mustParse(t, rules)
+	for _, tc := range []struct {
+		tool  string
+		input json.RawMessage
+		want  Action
+	}{
+		// Plain matches, and the default when nothing matches.
+		{"bash", bash("ls"), Allow},
+		{"bash", bash("ls -la src"), Allow},
+		{"bash", bash("go test ./..."), Allow},
+		{"bash", bash("go test"), Allow},
+		{"bash", bash("git status"), Allow},
+		{"bash", bash("git status --short"), Ask}, // no trailing *: exact words only
+		{"bash", bash("gofmt -l ."), Ask},
+		{"bash", bash("lsof"), Ask}, // words, not string prefixes
+		{"bash", bash("  ls   -l  "), Allow},
+
+		// Precedence: deny > ask > allow.
+		{"bash", bash("git push origin main"), Deny},
+		{"bash", bash("go test -exec sudo ./..."), Ask},
+		{"bash", bash("rm -rf /"), Deny},
+
+		// Compound commands: allowed only if every part is.
+		{"bash", bash("cd src && go test ./..."), Allow},
+		{"bash", bash("ls; cat a.txt | cat"), Allow},
+		{"bash", bash("ls && gofmt -w ."), Ask},
+		{"bash", bash("ls; rm -rf /"), Deny},
+		{"bash", bash("ls || git push"), Deny},
+		{"bash", bash("ls\nrm -rf x"), Deny},
+		{"bash", bash("ls & rm -rf x"), Deny},
+		{"bash", bash("go test ./... 2>&1 | cat"), Allow},
+		{"bash", bash("ls 2>/dev/null"), Allow},
+		{"bash", bash("ls;rm -rf x"), Deny},
+		{"bash", bash("ls&&rm -rf x"), Deny},
+		{"bash", bash("ls|rm -rf x"), Deny},
+		{"bash", bash("ls >/dev/null 2>&1"), Allow},
+		{"bash", bash("ls > /dev/null"), Allow},
+		{"bash", bash("ls >&2"), Allow},
+		{"bash", bash("ls >/dev/nullx"), Ask},
+		{"bash", bash("ls >&/tmp/x"), Ask},
+		{"bash", bash("ls 2>&1>out"), Ask},
+		{"bash", bash("{ ls; }"), Ask},
+		{"bash", bash(`cat "a"'b'c`), Allow},
+		{"bash", bash(""), Ask},
+
+		// Quotes: operators inside them are plain text.
+		{"bash", bash(`cat "a;b.txt"`), Allow},
+		{"bash", bash(`cat 'a && rm -rf x'`), Allow},
+		{"bash", bash(`cat "a\" ; rm -rf x"`), Allow},
+		{"bash", bash(`cat a\;rm`), Allow},
+		{"bash", bash(`cat "unclosed`), Ask},
+
+		// Things a rule can't vet never auto-allow, but deny still applies.
+		{"bash", bash("ls $(rm -rf x)"), Ask},
+		{"bash", bash("ls `rm -rf x`"), Ask},
+		{"bash", bash(`cat "$(whoami)"`), Ask},
+		{"bash", bash("cat <(ls)"), Ask},
+		{"bash", bash("ls > out.txt"), Ask},
+		{"bash", bash("cat < in.txt"), Ask},
+		{"bash", bash("cat <<EOF\nx\nEOF"), Ask},
+		{"bash", bash("$X ls"), Ask},
+		{"bash", bash("FOO=1 ls"), Ask},
+		{"bash", bash("(ls)"), Ask},
+		{"bash", bash("ls $(pwd); git push"), Deny},
+		{"bash", bash("cat '$(not a substitution)'"), Allow},
+
+		// File tools match the path.
+		{"edit_file", file("src/a.go"), Allow},
+		{"edit_file", file("./src/pkg/b.go"), Allow},
+		{"edit_file", file("src/secret/key.go"), Deny},
+		{"edit_file", file("main.go"), Ask},
+		{"edit_file", file("src/../main.go"), Ask},
+		{"edit_file", file("../outside/src/a.go"), Ask},
+		{"edit_file", file("/workspace/src/a.go"), Ask},
+		{"write_file", file("README.md"), Allow},
+		{"write_file", file("docs/README.md"), Ask}, // * stays within one directory
+		{"write_file", file("/tmp/x/y"), Allow},     // absolute patterns match absolute paths
+
+		// Defaults: read_file inside the workspace is allowed, the rest asks.
+		{"read_file", file("go.mod"), Allow},
+		{"read_file", file("deep/er/x.go"), Allow},
+		{"read_file", file("../x"), Ask},
+		{"read_file", file("/etc/passwd"), Ask},
+		{"write_file", file("a.txt"), Ask},
+		{"unknown_tool", json.RawMessage(`{}`), Ask},
+		{"bash", json.RawMessage(`not json`), Ask},
+	} {
+		got := p.Decide(tc.tool, tc.input)
+		if got.Action != tc.want {
+			t.Errorf("%s %s: %s (%s), want %s", tc.tool, tc.input, got.Action, got.Reason, tc.want)
+		}
+		if got.Reason == "" {
+			t.Errorf("%s %s: no reason given", tc.tool, tc.input)
+		}
+	}
+}
+
+func TestDecideReasons(t *testing.T) {
+	p := mustParse(t, rules)
+	for _, tc := range []struct {
+		input json.RawMessage
+		want  string
+	}{
+		{bash("git push"), "deny bash(git push *)"},
+		{bash("ls"), "allow bash(ls *)"},
+		{bash("gofmt -l ."), "no rule"},
+		{bash("ls $(pwd)"), "command substitution"},
+		{bash("ls > x"), "redirect"},
+	} {
+		if got := p.Decide("bash", tc.input); !strings.Contains(got.Reason, tc.want) {
+			t.Errorf("%s: reason %q, want it to mention %q", tc.input, got.Reason, tc.want)
+		}
+	}
+}
+
+func TestBareToolRules(t *testing.T) {
+	p := mustParse(t, `{"allow": ["bash"], "deny": ["write_file", "bash(git push *)"]}`)
+	for _, tc := range []struct {
+		tool  string
+		input json.RawMessage
+		want  Action
+	}{
+		{"bash", bash("anything $(at all) > x"), Allow},
+		{"bash", bash("ls && git push"), Deny}, // deny patterns still beat a bare allow
+		{"write_file", file("a.md"), Deny},
+		{"edit_file", file("a.md"), Ask},
+	} {
+		if got := p.Decide(tc.tool, tc.input); got.Action != tc.want {
+			t.Errorf("%s %s: %s (%s), want %s", tc.tool, tc.input, got.Action, got.Reason, tc.want)
+		}
+	}
+}
+
+func TestYolo(t *testing.T) {
+	p := mustParse(t, rules)
+	p.Yolo = true
+	for _, tc := range []struct {
+		input json.RawMessage
+		want  Action
+	}{
+		{bash("gofmt -w ."), Allow},
+		{bash("ls $(pwd)"), Allow},
+		{bash("go test -exec x ./..."), Allow},
+		{bash("git push"), Deny},
+	} {
+		if got := p.Decide("bash", tc.input); got.Action != tc.want {
+			t.Errorf("yolo %s: %s, want %s", tc.input, got.Action, tc.want)
+		}
+	}
+}
+
+func TestDefaultPolicy(t *testing.T) {
+	p := Default()
+	if got := p.Decide("read_file", file("a.go")).Action; got != Allow {
+		t.Errorf("read_file: %s", got)
+	}
+	if got := p.Decide("bash", bash("ls")).Action; got != Ask {
+		t.Errorf("bash: %s", got)
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	for _, tc := range []struct{ file, want string }{
+		{`{"allow": ["bash(ls"]}`, "bash(ls"},
+		{`{"allow": ["bsh(ls *)"]}`, "unknown tool"},
+		{`{"allow": ["bash()"]}`, "empty pattern"},
+		{`{"allow": ["bash(ls *) x"]}`, "bash(ls *) x"},
+		{`{"alow": ["bash"]}`, "alow"},
+		{`{"allow": ["edit_file(src/[)"]}`, "pattern"},
+		{`not json`, "invalid"},
+	} {
+		_, err := Parse([]byte(tc.file), knownTools)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Parse(%s) error = %v, want one mentioning %q", tc.file, err, tc.want)
+		}
+	}
+}

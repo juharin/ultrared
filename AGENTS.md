@@ -10,6 +10,7 @@ A coding-agent harness in Go, built for learning. Read `CONTEXT.md` for the curr
 - `internal/agent/`: the loop ("brain").
 - `internal/tools/`: tool definitions.
 - `internal/executor/`: the `Executor` interface ("hands") with `Local` and `Docker` implementations.
+- `internal/permission/`: permission rules (allow / ask / deny) as data; `Policy.Decide` is what the CLI gives `Agent.Permit`.
 - `internal/session/`: the events a session produces (`Event`, one type per kind of event), and the event log they are kept in (`ReadLog`, `LogPath`). The log is the session's source of truth; `Agent.Restore` rebuilds a conversation from it.
 
 ## Commands

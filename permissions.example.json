@@ -1,0 +1,13 @@
+{
+  "allow": [
+    "bash(ls *)", "bash(cat *)", "bash(head *)", "bash(tail *)", "bash(wc *)", "bash(pwd)",
+    "bash(rg *)", "bash(grep *)", "bash(cd *)", "bash(echo *)",
+    "bash(git status *)", "bash(git diff *)", "bash(git log *)", "bash(git show *)",
+    "bash(go build *)", "bash(go vet *)", "bash(go test *)", "bash(gofmt -l *)",
+    "bash(node --version)", "bash(npm --version)", "bash(npm test *)", "bash(npm run build *)"
+  ],
+  "ask": [],
+  "deny": [
+    "bash(git push *)"
+  ]
+}

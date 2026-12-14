@@ -1,0 +1,296 @@
+// Package permission decides, from rules written as data, whether a tool call
+// may run without asking, must be approved first, or is refused.
+//
+// A rules file lists rules under "allow", "ask" and "deny":
+//
+//	{
+//	  "allow": ["bash(go test *)", "bash(ls *)", "edit_file(src/**)"],
+//	  "ask":   ["bash(go test -exec *)"],
+//	  "deny":  ["bash(git push *)"]
+//	}
+//
+// A rule is a tool name, alone (every call of that tool) or with a pattern:
+//   - bash: the pattern is a command, matched word by word. `*` inside a word
+//     matches any characters; a last word of `*` matches any further words.
+//     So "go test *" matches "go test" and "go test -run X ./...", and
+//     "git status" matches only "git status".
+//   - Tools with a path (read_file, write_file, edit_file): the pattern is a
+//     path glob. `*` stays within one directory, `**` spans any number of
+//     them. Relative patterns match only paths inside the workspace, so a
+//     path with ".." that leaves it, or an absolute one, never matches
+//     "src/**"; an absolute pattern like "/tmp/**" matches absolute paths.
+//
+// Deny beats ask, and ask beats allow. A call no rule matches is asked
+// about. One rule is always there: read_file inside the workspace is allowed.
+//
+// A bash command is split at ;, &, &&, ||, | and newlines, and it is allowed
+// only if every part is. Things rules can't vet keep it from being allowed:
+// command substitution, redirects other than to /dev/null or between output
+// streams, subshells, variable assignments and a variable as the command.
+// Deny rules still apply to the parts that could be read, but they are a
+// guard rail, not a boundary: the sandbox is the boundary.
+package permission
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"path"
+	"slices"
+	"strings"
+)
+
+type Action string
+
+const (
+	Allow Action = "allow" // run without asking
+	Ask   Action = "ask"   // a client must approve it first
+	Deny  Action = "deny"  // refuse it; the model is told why
+)
+
+// Decision is what Decide concluded, and why, in words a person and the model
+// can read: the rule that decided, or what kept the call from being allowed.
+type Decision struct {
+	Action Action
+	Reason string
+}
+
+type Rule struct {
+	Action  Action
+	Tool    string
+	Pattern string // empty: every call of the tool
+	text    string
+}
+
+func (r Rule) String() string { return string(r.Action) + " " + r.text }
+
+// Policy is a parsed set of rules. Decide is safe for concurrent use.
+type Policy struct {
+	Rules []Rule
+	// Yolo turns every ask into an allow. Deny rules still apply.
+	Yolo bool
+}
+
+// builtIn is always part of a policy, after the file's rules.
+var builtIn = Rule{Action: Allow, Tool: "read_file", Pattern: "**", text: "read_file(**) (built in)"}
+
+// Default is the policy without a rules file: only the built-in rule.
+func Default() *Policy { return &Policy{Rules: []Rule{builtIn}} }
+
+// Parse reads a rules file. Rules must name one of tools, so a typo is an
+// error rather than a rule that silently never matches.
+func Parse(data []byte, tools []string) (*Policy, error) {
+	var f struct {
+		Allow []string `json:"allow"`
+		Ask   []string `json:"ask"`
+		Deny  []string `json:"deny"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&f); err != nil {
+		return nil, fmt.Errorf("permission rules: invalid JSON: %w", err)
+	}
+	p := &Policy{}
+	for _, list := range []struct {
+		action Action
+		rules  []string
+	}{{Deny, f.Deny}, {Ask, f.Ask}, {Allow, f.Allow}} {
+		for _, s := range list.rules {
+			r, err := parseRule(list.action, s, tools)
+			if err != nil {
+				return nil, fmt.Errorf("permission rules: %s rule %q: %w", list.action, s, err)
+			}
+			p.Rules = append(p.Rules, r)
+		}
+	}
+	p.Rules = append(p.Rules, builtIn)
+	return p, nil
+}
+
+func parseRule(action Action, s string, tools []string) (Rule, error) {
+	s = strings.TrimSpace(s)
+	r := Rule{Action: action, Tool: s, text: s}
+	if i := strings.IndexByte(s, '('); i >= 0 {
+		if !strings.HasSuffix(s, ")") {
+			return r, fmt.Errorf("want tool or tool(pattern)")
+		}
+		r.Tool, r.Pattern = s[:i], strings.TrimSpace(s[i+1:len(s)-1])
+		if r.Pattern == "" {
+			return r, fmt.Errorf("empty pattern; write just %q for every call", r.Tool)
+		}
+	}
+	if !slices.Contains(tools, r.Tool) {
+		return r, fmt.Errorf("unknown tool %q (known: %s)", r.Tool, strings.Join(tools, ", "))
+	}
+	if r.Pattern != "" && r.Tool != "bash" {
+		for _, seg := range strings.Split(r.Pattern, "/") {
+			if _, err := path.Match(seg, ""); err != nil {
+				return r, fmt.Errorf("bad path pattern: %w", err)
+			}
+		}
+	}
+	return r, nil
+}
+
+// Decide applies the rules to one tool call.
+func (p *Policy) Decide(tool string, input json.RawMessage) Decision {
+	d := p.decide(tool, input)
+	if d.Action == Ask && p.Yolo {
+		return Decision{Allow, d.Reason + "; allowed by -yolo"}
+	}
+	return d
+}
+
+func (p *Policy) decide(tool string, input json.RawMessage) Decision {
+	var in struct {
+		Command *string `json:"command"`
+		Path    *string `json:"path"`
+	}
+	if err := json.Unmarshal(input, &in); err != nil {
+		return Decision{Ask, "the tool input is not valid JSON"}
+	}
+	switch {
+	case tool == "bash" && in.Command != nil:
+		return p.decideBash(*in.Command)
+	case in.Path != nil:
+		return p.decideMatch(tool, func(r Rule) bool { return matchPath(r.Pattern, *in.Path) })
+	default:
+		return p.decideMatch(tool, func(Rule) bool { return false })
+	}
+}
+
+// decideMatch returns the first rule, in precedence order, that is for tool
+// and either has no pattern or whose pattern matches.
+func (p *Policy) decideMatch(tool string, match func(Rule) bool) Decision {
+	if r, ok := p.first(tool, match); ok {
+		return Decision{r.Action, r.String()}
+	}
+	return Decision{Ask, "no rule matches"}
+}
+
+func (p *Policy) first(tool string, match func(Rule) bool) (Rule, bool) {
+	for _, action := range []Action{Deny, Ask, Allow} {
+		for _, r := range p.Rules {
+			if r.Action == action && r.Tool == tool && (r.Pattern == "" || match(r)) {
+				return r, true
+			}
+		}
+	}
+	return Rule{}, false
+}
+
+func (p *Policy) decideBash(command string) Decision {
+	// A rule without a pattern covers every part of every command, and an
+	// allow without a pattern also covers what rules can't check.
+	bare, hasBare := p.first("bash", func(Rule) bool { return false })
+	if hasBare && bare.Action == Deny {
+		return Decision{Deny, bare.String()}
+	}
+	parts, problem := splitCommand(command)
+	var allowedBy []string
+	ask := ""
+	for _, words := range parts {
+		r, ok := p.first("bash", func(r Rule) bool { return matchWords(strings.Fields(r.Pattern), words) })
+		switch {
+		case !ok:
+			ask = cmp(ask, "no rule matches "+strings.Join(words, " "))
+		case r.Action == Deny:
+			return Decision{Deny, r.String()}
+		case r.Action == Ask:
+			ask = cmp(ask, r.String())
+		default:
+			if !slices.Contains(allowedBy, r.String()) {
+				allowedBy = append(allowedBy, r.String())
+			}
+		}
+	}
+	switch {
+	case problem != "" && ask == "" && hasBare && bare.Action == Allow:
+		return Decision{Allow, bare.String()}
+	case problem != "":
+		return Decision{Ask, problem + ", which rules can't check"}
+	case ask != "":
+		return Decision{Ask, ask}
+	case len(allowedBy) == 0:
+		return Decision{Ask, "empty command"}
+	}
+	return Decision{Allow, strings.Join(allowedBy, ", ")}
+}
+
+// cmp keeps the first reason.
+func cmp(have, next string) string {
+	if have != "" {
+		return have
+	}
+	return next
+}
+
+// matchWords matches a command's words against a pattern's: word by word,
+// with `*` inside a word matching any characters, and a last pattern word of
+// `*` matching any number of further words.
+func matchWords(pattern, words []string) bool {
+	for i, p := range pattern {
+		if p == "*" && i == len(pattern)-1 {
+			return true
+		}
+		if i >= len(words) || !globWord(p, words[i]) {
+			return false
+		}
+	}
+	return len(words) == len(pattern)
+}
+
+// globWord matches s against p, where `*` matches any run of characters.
+func globWord(p, s string) bool {
+	parts := strings.Split(p, "*")
+	if len(parts) == 1 {
+		return p == s
+	}
+	if !strings.HasPrefix(s, parts[0]) {
+		return false
+	}
+	s = s[len(parts[0]):]
+	for _, mid := range parts[1 : len(parts)-1] {
+		i := strings.Index(s, mid)
+		if i < 0 {
+			return false
+		}
+		s = s[i+len(mid):]
+	}
+	return strings.HasSuffix(s, parts[len(parts)-1])
+}
+
+// matchPath matches a tool's path against a path pattern (see the package
+// comment). A relative path that leaves the workspace never matches.
+func matchPath(pattern, p string) bool {
+	if p == "" {
+		return false
+	}
+	p = path.Clean(p)
+	if path.IsAbs(pattern) != path.IsAbs(p) {
+		return false
+	}
+	if p == ".." || strings.HasPrefix(p, "../") {
+		return false
+	}
+	return matchSegments(strings.Split(strings.TrimPrefix(pattern, "/"), "/"), strings.Split(strings.TrimPrefix(p, "/"), "/"))
+}
+
+func matchSegments(pattern, segs []string) bool {
+	if len(pattern) == 0 {
+		return len(segs) == 0
+	}
+	if pattern[0] == "**" {
+		for i := 0; i <= len(segs); i++ {
+			if matchSegments(pattern[1:], segs[i:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(segs) == 0 {
+		return false
+	}
+	ok, _ := path.Match(pattern[0], segs[0])
+	return ok && matchSegments(pattern[1:], segs[1:])
+}
