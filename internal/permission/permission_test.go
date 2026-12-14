@@ -384,6 +384,16 @@ func TestShellKeywords(t *testing.T) {
 		{"FOO=1 git status", Ask, Allow},
 		{"FOO=1", Ask, Allow},
 		{"'A=1' git push", Ask, Allow}, // quoted: a command named A=1, not an assignment
+		// Prefixes' own options go with them.
+		{"time -p git push origin main", Deny, Deny},
+		{"command -p git push", Deny, Deny},
+		{"exec -c git push", Deny, Deny},
+		{"exec -l git push", Deny, Deny},
+		{"exec -a name git push", Deny, Deny},
+		{"exec -cl -a name git push", Deny, Deny},
+		{"nohup -- git push", Deny, Deny},
+		{"time -p ls", Allow, Allow},
+		{"command -v git", Allow, Allow}, // checked as git: harmless, it only prints a path
 		// A backslash-newline is a line continuation: the shell removes it.
 		{"git \\\npush origin main", Deny, Deny},
 		{"gi\\\nt push", Deny, Deny},
