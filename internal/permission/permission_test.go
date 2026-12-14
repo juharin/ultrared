@@ -380,6 +380,13 @@ func TestShellKeywords(t *testing.T) {
 		{"FOO=1 git status", Ask, Allow},
 		{"FOO=1", Ask, Allow},
 		{"'A=1' git push", Ask, Allow}, // quoted: a command named A=1, not an assignment
+		// A backslash-newline is a line continuation: the shell removes it.
+		{"git \\\npush origin main", Deny, Deny},
+		{"gi\\\nt push", Deny, Deny},
+		{"git pu\\\nsh", Deny, Deny},
+		{"git \"pu\\\nsh\"", Deny, Deny},
+		{"ls \\\n  -la", Allow, Allow},
+		{"git 'pu\\\nsh'", Allow, Allow}, // in single quotes it stays, so it isn't push
 	} {
 		p.Yolo = false
 		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.want {

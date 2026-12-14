@@ -121,7 +121,11 @@ func splitCommand(cmd string) (parts [][]shellWord, problem string) {
 				endPart()
 			}
 		case '\\':
-			if next != 0 {
+			switch next {
+			case 0:
+			case '\n': // a line continuation: the shell removes both
+				i++
+			default:
 				add(string(c)+string(next), string(next))
 				i++
 			}
@@ -140,7 +144,10 @@ func splitCommand(cmd string) (parts [][]shellWord, problem string) {
 			j := i + 1
 			for ; j < len(rs) && rs[j] != '"'; j++ {
 				switch {
-				case rs[j] == '\\' && j+1 < len(rs) && strings.ContainsRune("$`\"\\\n", rs[j+1]):
+				case rs[j] == '\\' && j+1 < len(rs) && rs[j+1] == '\n': // a line continuation
+					j++
+					continue
+				case rs[j] == '\\' && j+1 < len(rs) && strings.ContainsRune("$`\"\\", rs[j+1]):
 					raw, value = append(raw, rs[j], rs[j+1]), append(value, rs[j+1])
 					j++
 					continue
