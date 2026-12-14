@@ -14,9 +14,11 @@ type word struct {
 
 // splitCommand splits a shell command into simple commands, each a list of
 // words, the way sh would split it at ;, &, &&, ||, | and newlines, honoring
-// quotes and backslashes. It doesn't expand anything. problem names the
-// first thing in the command that rules can't vet (see the package comment);
-// the parts are still returned, so deny rules can be checked against them.
+// quotes and backslashes. It doesn't expand anything. The commands inside
+// substitutions ($(...), backticks, <(...)) and subshells are split out as
+// parts of their own, so rules see them. problem names the first thing in
+// the command that rules can't vet (see the package comment); the parts are
+// still returned, so deny rules can be checked against them.
 func splitCommand(cmd string) (parts [][]string, problem string) {
 	var (
 		cur   word
@@ -48,6 +50,23 @@ func splitCommand(cmd string) (parts [][]string, problem string) {
 	}
 
 	rs := []rune(cmd)
+	// nested splits the commands inside rs[from:end], e.g. the text of a
+	// $(...), into parts of their own, so rules see them too. end is the
+	// closing character's index, len(rs) if there is none. It returns
+	// rs[start:end+1], the text as written.
+	nested := func(start, from, end int) []rune {
+		if end >= len(rs) {
+			flag("an unclosed substitution or subshell")
+		}
+		inner, _ := splitCommand(string(rs[from:min(end, len(rs))]))
+		parts = append(parts, inner...)
+		return rs[start:min(end+1, len(rs))]
+	}
+	substitution := func(start, from, end int) []rune {
+		flag("command substitution")
+		return nested(start, from, end)
+	}
+
 	for i := 0; i < len(rs); i++ {
 		c := rs[i]
 		next := rune(0)
@@ -89,12 +108,22 @@ func splitCommand(cmd string) (parts [][]string, problem string) {
 					raw, value = append(raw, rs[j], rs[j+1]), append(value, rs[j+1])
 					j++
 					continue
-				case rs[j] == '`', rs[j] == '$' && j+1 < len(rs) && rs[j+1] == '(':
-					flag("command substitution")
+				case rs[j] == '`':
+					end := closingBacktick(rs, j)
+					text := substitution(j, j+1, end)
+					raw, value = append(raw, text...), append(value, text...)
+					j = min(end, len(rs)-1)
+					continue
+				case rs[j] == '$' && j+1 < len(rs) && rs[j+1] == '(':
+					end := closing(rs, j+1)
+					text := substitution(j, j+2, end)
+					raw, value = append(raw, text...), append(value, text...)
+					j = min(end, len(rs)-1)
+					continue
 				}
 				raw, value = append(raw, rs[j]), append(value, rs[j])
 			}
-			if j == len(rs) {
+			if j >= len(rs) {
 				flag("an unclosed quote")
 			} else {
 				raw = append(raw, '"')
@@ -102,27 +131,88 @@ func splitCommand(cmd string) (parts [][]string, problem string) {
 			add(string(raw), string(value))
 			i = j
 		case '`':
-			flag("command substitution")
-			add("`", "`")
+			end := closingBacktick(rs, i)
+			text := string(substitution(i, i+1, end))
+			add(text, text)
+			i = end
 		case '$':
-			if next == '(' {
-				flag("command substitution")
+			if next != '(' {
+				add("$", "$")
+				break
 			}
-			add("$", "$")
-		case '(', ')':
-			if !strings.HasSuffix(cur.raw, "$") && !strings.HasSuffix(cur.raw, "<") {
-				flag("a subshell")
-			}
-			add(string(c), string(c))
+			end := closing(rs, i+1)
+			text := string(substitution(i, i+2, end))
+			add(text, text)
+			i = end
+		case '(':
+			flag("a subshell")
+			end := closing(rs, i)
+			text := string(nested(i, i+1, end))
+			add(text, text)
+			i = end
+		case ')':
+			flag("a subshell")
+			add(")", ")")
 		case '<', '>':
 			cur.redirect = true
-			add(string(c), string(c))
+			if next != '(' {
+				add(string(c), string(c))
+				break
+			}
+			flag("process substitution")
+			end := closing(rs, i+1)
+			text := string(nested(i, i+2, end))
+			add(text, text)
+			i = end
 		default:
 			add(string(c), string(c))
 		}
 	}
 	endPart()
 	return parts, problem
+}
+
+// closing returns the index of the ) that closes the ( at rs[open], skipping
+// quoted text, escapes and backticks, or len(rs) if nothing closes it.
+func closing(rs []rune, open int) int {
+	depth := 0
+	for j := open; j < len(rs); j++ {
+		switch rs[j] {
+		case '\\':
+			j++
+		case '\'':
+			for j++; j < len(rs) && rs[j] != '\''; j++ {
+			}
+		case '"', '`':
+			q := rs[j]
+			for j++; j < len(rs) && rs[j] != q; j++ {
+				if rs[j] == '\\' {
+					j++
+				}
+			}
+		case '(':
+			depth++
+		case ')':
+			if depth--; depth == 0 {
+				return j
+			}
+		}
+	}
+	return len(rs)
+}
+
+// closingBacktick returns the index of the backtick that closes the one at
+// rs[open], or len(rs).
+func closingBacktick(rs []rune, open int) int {
+	for j := open + 1; j < len(rs); j++ {
+		switch rs[j] {
+		case '\\':
+			j++
+		case '`':
+			return j
+		}
+	}
+	return len(rs)
 }
 
 var (

@@ -88,8 +88,10 @@ func TestDecide(t *testing.T) {
 		{"bash", bash(`cat "unclosed`), Ask},
 
 		// Things a rule can't vet never auto-allow, but deny still applies.
-		{"bash", bash("ls $(rm -rf x)"), Ask},
-		{"bash", bash("ls `rm -rf x`"), Ask},
+		{"bash", bash("ls $(rm -rf x)"), Deny}, // substitutions are split too, for deny rules
+		{"bash", bash("ls `rm -rf x`"), Deny},
+		{"bash", bash("ls $(pwd)"), Ask},
+		{"bash", bash("ls `pwd`"), Ask},
 		{"bash", bash(`cat "$(whoami)"`), Ask},
 		{"bash", bash("cat <(ls)"), Ask},
 		{"bash", bash("ls > out.txt"), Ask},
@@ -179,6 +181,21 @@ func TestYolo(t *testing.T) {
 		{bash("ls $(pwd)"), Allow},
 		{bash("go test -exec x ./..."), Allow},
 		{bash("git push"), Deny},
+		// Deny rules see inside substitutions and subshells, so -yolo can't
+		// be used to run a denied command through one.
+		{bash("echo $(git push origin main)"), Deny},
+		{bash("echo `git push origin main`"), Deny},
+		{bash(`echo "$(git push origin main)"`), Deny},
+		{bash("echo \"`git push`\""), Deny},
+		{bash("echo $(echo $(git push))"), Deny},
+		{bash(`echo $(echo ")" ; git push)`), Deny},
+		{bash("cat <(git push)"), Deny},
+		{bash("cat >(git push)"), Deny},
+		{bash("(git push)"), Deny},
+		{bash("( cd x && git push origin )"), Deny},
+		{bash("echo $(git push"), Deny}, // unclosed: the rest is still read
+		{bash("echo '$(git push)'"), Allow},
+		{bash("echo $((1 + 2))"), Allow},
 	} {
 		if got := p.Decide("bash", tc.input); got.Action != tc.want {
 			t.Errorf("yolo %s: %s, want %s", tc.input, got.Action, tc.want)

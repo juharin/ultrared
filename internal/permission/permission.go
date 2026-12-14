@@ -27,8 +27,13 @@
 // only if every part is. Things rules can't vet keep it from being allowed:
 // command substitution, redirects other than to /dev/null or between output
 // streams, subshells, variable assignments and a variable as the command.
-// Deny rules still apply to the parts that could be read, but they are a
-// guard rail, not a boundary: the sandbox is the boundary.
+// The commands inside $(...), backticks, <(...) and subshells are split out
+// as parts too, so deny rules see them.
+//
+// Deny rules match commands as written. A wrapper (sh -c '...', eval, env,
+// xargs) or a reordered command (git -C . push) gets past them, and with
+// -yolo it then runs without asking. So deny is a guard rail, not a
+// guarantee: the sandbox is the boundary.
 package permission
 
 import (
