@@ -371,6 +371,15 @@ func TestShellKeywords(t *testing.T) {
 		{"for f in a b; do cat $f; done", Ask, Allow},
 		{"while ls; do git status; done", Allow, Allow},
 		{"if x=1; then ls; fi", Ask, Allow}, // the assignment behind if is still seen
+		// Assignments in front of a command are dropped too, and still ask.
+		{"GIT_CONFIG_NOSYSTEM=1 git push origin main", Deny, Deny},
+		{"A=1 B='x y' git push", Deny, Deny},
+		{"if A=1 git push; then ls; fi", Deny, Deny},
+		{"A=1 time B=2 git push", Deny, Deny},
+		{"FOO=1 ls", Ask, Allow},
+		{"FOO=1 git status", Ask, Allow},
+		{"FOO=1", Ask, Allow},
+		{"'A=1' git push", Ask, Allow}, // quoted: a command named A=1, not an assignment
 	} {
 		p.Yolo = false
 		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.want {

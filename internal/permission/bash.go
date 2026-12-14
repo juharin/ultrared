@@ -298,6 +298,19 @@ var keywords = map[string]bool{
 	"time": true, "coproc": true, "exec": true, "command": true, "builtin": true, "nohup": true,
 }
 
+// leading reports whether w is a keyword or an assignment that may stand in
+// front of a command, flagging an assignment.
+func leading(w word, flag func(string)) bool {
+	switch {
+	case w.raw == w.value && keywords[w.value]:
+		return true
+	case assignment.MatchString(w.raw):
+		flag("a variable assignment")
+		return true
+	}
+	return false
+}
+
 // finishPart checks one simple command's words, drops harmless redirects and
 // leading shell keywords, and returns the rest.
 func finishPart(words []word, flag func(string)) []shellWord {
@@ -316,8 +329,11 @@ func finishPart(words []word, flag func(string)) []shellWord {
 		}
 		kept = append(kept, w)
 	}
-	// A keyword counts only as written plainly: "if" quoted is a command.
-	for len(kept) > 0 && kept[0].raw == kept[0].value && keywords[kept[0].value] {
+	// Keywords and assignments (FOO=1 git push) in front of the command go,
+	// so rules see the command. A keyword counts only as written plainly:
+	// "if" quoted is a command. An assignment still asks: it changes what
+	// the command does in ways rules can't see.
+	for len(kept) > 0 && leading(kept[0], flag) {
 		kept = kept[1:]
 	}
 	if len(kept) > 0 && kept[0].raw == kept[0].value {
@@ -337,9 +353,6 @@ func finishPart(words []word, flag func(string)) []shellWord {
 	var out []shellWord
 	for _, w := range kept {
 		if len(out) == 0 {
-			if assignment.MatchString(w.raw) {
-				flag("a variable assignment")
-			}
 			if strings.Contains(w.raw, "$") {
 				flag("a variable as the command")
 			}

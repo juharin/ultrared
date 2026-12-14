@@ -35,8 +35,9 @@
 // a glob, a brace) may become any words; if the command could then match a
 // deny rule, it asks, and -yolo doesn't turn that ask into an allow.
 // The commands inside $(...), backticks, <(...) and subshells are split out
-// as parts too, and shell keywords in front of a command (if, then, while,
-// do, !, time, exec, ...) are dropped, so deny rules see them. A case
+// as parts too, and shell keywords and assignments in front of a command
+// (if, then, while, do, !, time, exec, FOO=1, ...) are dropped, so deny
+// rules see them. A case
 // statement isn't followed: it asks, even with -yolo when deny rules exist.
 //
 // Deny rules match commands as written. A wrapper (sh -c '...', eval, env,
