@@ -305,6 +305,26 @@ var keywords = map[string]bool{
 	"time": true, "coproc": true, "exec": true, "command": true, "builtin": true, "nohup": true,
 }
 
+// prefixes are the keywords that run the command after them and take
+// options of their own (time -p, exec -a NAME, nohup --).
+var prefixes = map[string]bool{"time": true, "exec": true, "command": true, "builtin": true, "nohup": true}
+
+// dropOptions drops a prefix's options from the front of words: words that
+// start with "-", up to and including "--", and the NAME after exec's -a.
+func dropOptions(prefix string, words []word) []word {
+	for len(words) > 0 && words[0].raw == words[0].value && strings.HasPrefix(words[0].value, "-") {
+		opt := words[0].value
+		words = words[1:]
+		if opt == "--" {
+			break
+		}
+		if prefix == "exec" && !strings.HasPrefix(opt, "--") && strings.Contains(opt, "a") && len(words) > 0 {
+			words = words[1:]
+		}
+	}
+	return words
+}
+
 // leading reports whether w is a keyword or an assignment that may stand in
 // front of a command, flagging an assignment.
 func leading(w word, flag func(string)) bool {
@@ -341,7 +361,11 @@ func finishPart(words []word, flag func(string)) []shellWord {
 	// "if" quoted is a command. An assignment still asks: it changes what
 	// the command does in ways rules can't see.
 	for len(kept) > 0 && leading(kept[0], flag) {
+		w := kept[0]
 		kept = kept[1:]
+		if prefixes[w.value] && w.raw == w.value {
+			kept = dropOptions(w.value, kept)
+		}
 	}
 	if len(kept) > 0 && kept[0].raw == kept[0].value {
 		switch kept[0].value {
