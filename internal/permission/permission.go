@@ -50,6 +50,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"path"
 	"slices"
 	"strings"
@@ -111,6 +112,11 @@ func Parse(data []byte, tools []string) (*Policy, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("permission rules: invalid JSON: %w", err)
+	}
+	// Decode reads one value. Anything after it, such as a second object
+	// holding the deny rules, would be ignored without a word.
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("permission rules: unexpected data after the rules object")
 	}
 	p := &Policy{}
 	for _, list := range []struct {
