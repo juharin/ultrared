@@ -20,7 +20,9 @@
 //     path with ".." that leaves it, or an absolute one, never matches
 //     "src/**"; an absolute pattern like "/tmp/**" matches absolute paths.
 //     A path with a backslash or a colon matches no pattern (on Windows it
-//     could be absolute or leave the workspace), so it asks.
+//     could be absolute or leave the workspace), so it asks. With
+//     Policy.Resolve set, a path is also decided by where it really leads
+//     (symlinks followed), and the stricter answer wins.
 //
 // Deny beats ask, and ask beats allow. A call no rule matches is asked
 // about. One rule is always there: read_file inside the workspace is allowed.
@@ -76,6 +78,12 @@ type Policy struct {
 	Rules []Rule
 	// Yolo turns every ask into an allow. Deny rules still apply.
 	Yolo bool
+	// Resolve, if set, tells where a tool's path really leads, following
+	// symlinks: relative to the workspace if it stays inside, absolute if
+	// not. A path call is then decided on both the path as written and the
+	// real one, and the stricter answer wins, so a symlink can't lead an
+	// allowed path somewhere rules don't allow.
+	Resolve func(path string) (string, error)
 }
 
 // builtIn is always part of a policy, after the file's rules.
@@ -160,10 +168,36 @@ func (p *Policy) decide(tool string, input json.RawMessage) Decision {
 	case tool == "bash" && in.Command != nil:
 		return p.decideBash(*in.Command)
 	case in.Path != nil:
-		return p.decideMatch(tool, func(r Rule) bool { return matchPath(r.Pattern, *in.Path) })
+		return p.decidePath(tool, *in.Path)
 	default:
 		return p.decideMatch(tool, func(Rule) bool { return false })
 	}
+}
+
+func (p *Policy) decidePath(tool, written string) Decision {
+	d := p.decideMatch(tool, func(r Rule) bool { return matchPath(r.Pattern, written) })
+	if p.Resolve == nil || d.Action == Deny {
+		return d
+	}
+	real, err := p.Resolve(written)
+	if err != nil {
+		return stricter(d, Decision{Ask, "can't tell where " + written + " leads: " + err.Error()})
+	}
+	if real == written {
+		return d
+	}
+	r := p.decideMatch(tool, func(r Rule) bool { return matchPath(r.Pattern, real) })
+	r.Reason = written + " leads to " + real + ": " + r.Reason
+	return stricter(d, r)
+}
+
+// stricter returns b if it is stricter than a (deny > ask > allow), else a.
+func stricter(a, b Decision) Decision {
+	rank := map[Action]int{Allow: 0, Ask: 1, Deny: 2}
+	if rank[b.Action] > rank[a.Action] {
+		return b
+	}
+	return a
 }
 
 // decideMatch returns the first rule, in precedence order, that is for tool

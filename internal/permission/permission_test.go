@@ -2,6 +2,7 @@ package permission
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -239,5 +240,54 @@ func TestParseErrors(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("Parse(%s) error = %v, want one mentioning %q", tc.file, err, tc.want)
 		}
+	}
+}
+
+// With Resolve set, a path call is decided on the path as written and on
+// where it really leads, and the stricter answer wins, so a symlink can't
+// turn an ask or a deny into an allow.
+func TestDecideResolvesPaths(t *testing.T) {
+	p := mustParse(t, rules)
+	links := map[string]string{
+		"src/out":     "/home/me/.ssh/id_rsa", // leads outside the workspace
+		"src/secret2": "src/secret/key.go",    // leads to a denied path
+		"src/fine":    "src/real.go",          // stays allowed
+		"notes.md":    "src/x.md",             // written path asks, real one allowed: asks
+		"x.md":        "/tmp/x",               // both the written and the real path are allowed
+		"src/broken":  "",                     // can't be resolved
+		"src/winlike": `C:\Users\me\x`,        // real path matches nothing
+	}
+	p.Resolve = func(path string) (string, error) {
+		if real, ok := links[path]; ok {
+			if real == "" {
+				return "", errors.New("permission denied")
+			}
+			return real, nil
+		}
+		return path, nil
+	}
+	for _, tc := range []struct {
+		tool, path string
+		want       Action
+		reason     string
+	}{
+		{"edit_file", "src/a.go", Allow, "allow edit_file(src/**)"},
+		{"edit_file", "src/out", Ask, "/home/me/.ssh/id_rsa"},
+		{"read_file", "src/out", Ask, "/home/me/.ssh/id_rsa"},
+		{"edit_file", "src/secret2", Deny, "deny edit_file(src/secret/**)"},
+		{"edit_file", "src/fine", Allow, "allow edit_file(src/**)"},
+		{"edit_file", "notes.md", Ask, "no rule"},
+		{"write_file", "x.md", Allow, "allow write_file(*.md)"},
+		{"edit_file", "src/broken", Ask, "permission denied"},
+		{"edit_file", "src/winlike", Ask, `C:\Users\me\x`},
+	} {
+		got := p.Decide(tc.tool, file(tc.path))
+		if got.Action != tc.want || !strings.Contains(got.Reason, tc.reason) {
+			t.Errorf("%s %s: %s (%s), want %s mentioning %q", tc.tool, tc.path, got.Action, got.Reason, tc.want, tc.reason)
+		}
+	}
+	// Bash commands aren't resolved; their paths are the sandbox's business.
+	if got := p.Decide("bash", bash("cat src/out")); got.Action != Allow {
+		t.Errorf("bash cat: %s (%s)", got.Action, got.Reason)
 	}
 }
