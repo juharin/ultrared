@@ -479,3 +479,25 @@ func TestStrictYolo(t *testing.T) {
 		}
 	}
 }
+
+// A path that can't be resolved may lead anywhere: it asks, even with
+// -yolo, where an allowed write through a dangling link could otherwise
+// land outside the workspace.
+func TestUnresolvedPathAsksUnderYolo(t *testing.T) {
+	p := mustParse(t, `{"allow": ["write_file(src/**)"]}`)
+	p.Yolo = true
+	p.Resolve = func(path string) (string, error) {
+		if path == "src/out" {
+			return "", errors.New("too many links")
+		}
+		return path, nil
+	}
+	in := json.RawMessage(`{"path": "src/out", "content": ""}`)
+	if got := p.Decide("write_file", in); got.Action != Ask {
+		t.Errorf("unresolved src/out under -yolo: %s (%s), want ask", got.Action, got.Reason)
+	}
+	in = json.RawMessage(`{"path": "src/a.go", "content": ""}`)
+	if got := p.Decide("write_file", in); got.Action != Allow {
+		t.Errorf("src/a.go under -yolo: %s (%s), want allow", got.Action, got.Reason)
+	}
+}

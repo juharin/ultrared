@@ -197,7 +197,10 @@ func (p *Policy) decidePath(tool, written string) Decision {
 	}
 	real, err := p.Resolve(written)
 	if err != nil {
-		return stricter(d, Decision{Action: Ask, Reason: "can't tell where " + written + " leads: " + err.Error()})
+		// It may lead anywhere, so -yolo must not run it unasked.
+		d = stricter(d, Decision{Action: Ask, Reason: "can't tell where " + written + " leads: " + err.Error()})
+		d.firm = d.Action == Ask
+		return d
 	}
 	if real == written {
 		return d
