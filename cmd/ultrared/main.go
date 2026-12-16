@@ -34,7 +34,7 @@ func main() {
 	image := flag.String("docker", "", "run tools in a container from this image (empty = run on host)")
 	runtime := flag.String("runtime", "", "container runtime, e.g. runsc for gVisor")
 	network := flag.Bool("net", false, "give the container network access")
-	yolo := flag.Bool("yolo", false, "allow every tool call that no deny rule refuses, without asking")
+	yolo := flag.Bool("yolo", false, "run tool calls without asking, unless a deny rule refuses them; with deny rules, bash commands that rules don't match still ask")
 	permFile := flag.String("permissions", "", "permission rules file (default: <user config dir>/ultrared/permissions.json, if it exists)")
 	model := flag.String("model", string(agent.DefaultModel), "model id")
 	sessionsDir := flag.String("sessions", "", "keep each session's event log in this directory, as <id>.jsonl")
@@ -109,7 +109,7 @@ func main() {
 	}
 	fmt.Println("permission rules:", rulesDesc)
 	if *yolo {
-		fmt.Println("-yolo: tool calls run without asking, unless a deny rule refuses them")
+		fmt.Println("-yolo: tool calls run without asking, unless a deny rule refuses them (with deny rules, bash commands no rule matches still ask)")
 	}
 
 	scanner := bufio.NewScanner(os.Stdin)
