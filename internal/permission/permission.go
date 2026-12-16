@@ -37,13 +37,16 @@
 // The commands inside $(...), backticks, <(...) and subshells are split out
 // as parts too, and shell keywords and assignments in front of a command
 // (if, then, while, do, !, time, exec, FOO=1, ...) are dropped, so deny
-// rules see them. A case
-// statement isn't followed: it asks, even with -yolo when deny rules exist.
+// rules see them. A case statement isn't followed.
 //
-// Deny rules match commands as written. A wrapper (sh -c '...', eval, env,
-// xargs) or a reordered command (git -C . push) gets past them, and with
-// -yolo it then runs without asking. So deny is a guard rail, not a
-// guarantee: the sandbox is the boundary.
+// Deny rules match commands as written, so a wrapper (sh -c '...', env,
+// xargs, node -e) gets past them. That is why -yolo is stricter when there
+// are deny rules: it then skips asking for a bash command only if allow or
+// ask rules match every part and nothing in front assigns a variable
+// (GIT_EXTERNAL_DIFF=... can make an allowed git diff run anything). Deny
+// then holds as far as the allow rules are narrow: git * allows
+// git -C . push, and npm test runs whatever package.json says. Rules are a
+// guard rail; the sandbox is the boundary.
 package permission
 
 import (
@@ -204,6 +207,11 @@ func (p *Policy) decidePath(tool, written string) Decision {
 	return stricter(d, r)
 }
 
+// hasDeny reports whether any rule denies anything.
+func (p *Policy) hasDeny() bool {
+	return slices.ContainsFunc(p.Rules, func(r Rule) bool { return r.Action == Deny })
+}
+
 // stricter returns b if it is stricter than a (deny > ask > allow), else a.
 func stricter(a, b Decision) Decision {
 	rank := map[Action]int{Allow: 0, Ask: 1, Deny: 2}
@@ -240,7 +248,16 @@ func (p *Policy) decideBash(command string) Decision {
 	if hasBare && bare.Action == Deny {
 		return Decision{Action: Deny, Reason: bare.String()}
 	}
-	parts, problem := splitCommand(command)
+	parts, problems := splitCommand(command)
+	problem := ""
+	if len(problems) > 0 {
+		problem = problems[0]
+	}
+	// With deny rules, -yolo may only skip asking when rules know every
+	// part: an unknown command (sh -c, env, node -e) could run a denied one,
+	// and an assignment can make a known command run anything
+	// (GIT_EXTERNAL_DIFF=... git diff).
+	firm := p.hasDeny() && slices.Contains(problems, "a variable assignment")
 	var allowedBy []string
 	ask, maybeDenied := "", ""
 	for _, words := range parts {
@@ -260,6 +277,7 @@ func (p *Policy) decideBash(command string) Decision {
 		switch {
 		case !ok:
 			ask = cmp(ask, "no rule matches "+strings.Join(values, " "))
+			firm = firm || p.hasDeny()
 		case r.Action == Deny:
 			return Decision{Action: Deny, Reason: r.String()}
 		case r.Action == Ask:
@@ -276,9 +294,9 @@ func (p *Policy) decideBash(command string) Decision {
 	case problem != "" && ask == "" && hasBare && bare.Action == Allow:
 		return Decision{Action: Allow, Reason: bare.String()}
 	case problem != "":
-		return Decision{Action: Ask, Reason: problem + ", which rules can't check"}
+		return Decision{Action: Ask, Reason: problem + ", which rules can't check", firm: firm}
 	case ask != "":
-		return Decision{Action: Ask, Reason: ask}
+		return Decision{Action: Ask, Reason: ask, firm: firm}
 	case len(allowedBy) == 0:
 		return Decision{Action: Ask, Reason: "empty command"}
 	}

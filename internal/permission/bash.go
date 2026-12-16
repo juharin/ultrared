@@ -2,6 +2,7 @@ package permission
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -13,6 +14,7 @@ type word struct {
 	redirect   bool // has an unquoted < or >
 	wild       bool // the shell expands it: $..., a glob or a brace, so it may become any words
 	brace      bool // has an unquoted {, which may start a brace expansion
+	subshell   bool // is a (...) subshell, whose commands are parts of their own
 }
 
 // shellWord is a word of a split command: its text, and whether the shell
@@ -35,15 +37,15 @@ func expansionStart(r rune) bool {
 // parts of their own, so rules see them. problem names the first thing in
 // the command that rules can't vet (see the package comment); the parts are
 // still returned, so deny rules can be checked against them.
-func splitCommand(cmd string) (parts [][]shellWord, problem string) {
+func splitCommand(cmd string) (parts [][]shellWord, problems []string) {
 	var (
 		cur   word
 		inCur bool // cur has started, even if empty ("" is a word)
 		words []word
 	)
 	flag := func(p string) {
-		if problem == "" {
-			problem = p
+		if !slices.Contains(problems, p) {
+			problems = append(problems, p)
 		}
 	}
 	endWord := func() {
@@ -77,7 +79,10 @@ func splitCommand(cmd string) (parts [][]shellWord, problem string) {
 		if end >= len(rs) {
 			flag("an unclosed substitution or subshell")
 		}
-		inner, _ := splitCommand(string(rs[from:min(end, len(rs))]))
+		inner, innerProblems := splitCommand(string(rs[from:min(end, len(rs))]))
+		for _, p := range innerProblems {
+			flag(p)
+		}
 		parts = append(parts, inner...)
 		return rs[start:min(end+1, len(rs))]
 	}
@@ -94,7 +99,10 @@ func splitCommand(cmd string) (parts [][]shellWord, problem string) {
 		inner := string(rs[min(start+3, len(rs)):max(min(end-1, len(rs)), min(start+3, len(rs)))])
 		if strings.Contains(inner, "$(") || strings.Contains(inner, "`") {
 			cur.wild = true
-			sub, _ := splitCommand("echo " + inner)
+			sub, subProblems := splitCommand("echo " + inner)
+			for _, p := range subProblems {
+				flag(p)
+			}
 			parts = append(parts, sub...)
 		}
 		if end >= len(rs) {
@@ -227,6 +235,7 @@ func splitCommand(cmd string) (parts [][]shellWord, problem string) {
 			flag("a subshell")
 			end := closing(rs, i)
 			text := string(nested(i, i+1, end)) // its commands are checked as parts
+			cur.subshell = !inCur
 			add(text, text)
 			i = end
 		case '*', '?', '[': // globs: expanded, but harmless in arguments
@@ -255,7 +264,7 @@ func splitCommand(cmd string) (parts [][]shellWord, problem string) {
 		}
 	}
 	endPart()
-	return parts, problem
+	return parts, problems
 }
 
 // ansiC reads the $'...' quote whose ' is at rs[open], returning the index
@@ -395,6 +404,9 @@ func finishPart(words []word, flag func(string)) []shellWord {
 				continue
 			}
 			flag("a redirect")
+		}
+		if w.subshell {
+			continue // its commands are parts already
 		}
 		kept = append(kept, w)
 	}

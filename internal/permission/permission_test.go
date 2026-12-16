@@ -190,8 +190,9 @@ func TestYolo(t *testing.T) {
 		input json.RawMessage
 		want  Action
 	}{
-		{bash("gofmt -w ."), Allow},
-		{bash("ls $(pwd)"), Allow},
+		// With deny rules, a command no rule matches still asks.
+		{bash("gofmt -w ."), Ask},
+		{bash("ls $(pwd)"), Ask},
 		{bash("go test -exec x ./..."), Allow},
 		{bash("git push"), Deny},
 		// Deny rules see inside substitutions and subshells, so -yolo can't
@@ -207,8 +208,10 @@ func TestYolo(t *testing.T) {
 		{bash("(git push)"), Deny},
 		{bash("( cd x && git push origin )"), Deny},
 		{bash("echo $(git push"), Deny}, // unclosed: the rest is still read
-		{bash("echo '$(git push)'"), Allow},
-		{bash("echo $((1 + 2))"), Allow},
+		{bash("echo '$(git push)'"), Ask},
+		{bash("echo $((1 + 2))"), Ask},
+		{bash("ls $((1 + 2))"), Allow},
+		{bash("ls '$(git push)'"), Allow},
 	} {
 		if got := p.Decide("bash", tc.input); got.Action != tc.want {
 			t.Errorf("yolo %s: %s, want %s", tc.input, got.Action, tc.want)
@@ -374,16 +377,16 @@ func TestShellKeywords(t *testing.T) {
 		{"if git status; then ls; fi", Allow, Allow},
 		{"for f in a b; do cat $f; done", Ask, Allow},
 		{"while ls; do git status; done", Allow, Allow},
-		{"if x=1; then ls; fi", Ask, Allow}, // the assignment behind if is still seen
+		{"if x=1; then ls; fi", Ask, Ask}, // the assignment behind if is still seen
 		// Assignments in front of a command are dropped too, and still ask.
 		{"GIT_CONFIG_NOSYSTEM=1 git push origin main", Deny, Deny},
 		{"A=1 B='x y' git push", Deny, Deny},
 		{"if A=1 git push; then ls; fi", Deny, Deny},
 		{"A=1 time B=2 git push", Deny, Deny},
-		{"FOO=1 ls", Ask, Allow},
-		{"FOO=1 git status", Ask, Allow},
-		{"FOO=1", Ask, Allow},
-		{"'A=1' git push", Ask, Allow}, // quoted: a command named A=1, not an assignment
+		{"FOO=1 ls", Ask, Ask}, // with deny rules, assignments ask even with -yolo
+		{"FOO=1 git status", Ask, Ask},
+		{"FOO=1", Ask, Ask},
+		{"'A=1' git push", Ask, Ask}, // quoted: a command named A=1, which no rule knows
 		// Prefixes' own options go with them.
 		{"time -p git push origin main", Deny, Deny},
 		{"command -p git push", Deny, Deny},
@@ -419,6 +422,60 @@ func TestShellKeywords(t *testing.T) {
 		p.Yolo = true
 		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.yolo {
 			t.Errorf("yolo %s: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.yolo)
+		}
+	}
+}
+
+// With deny rules, -yolo runs a bash command unasked only if rules match
+// every part of it: a command no rule knows could be a denied one in
+// disguise (sh -c, env, node -e).
+func TestStrictYolo(t *testing.T) {
+	p := mustParse(t, `{"allow": ["bash(git status *)", "bash(ls *)", "bash(cat *)", "bash(echo *)"], "ask": ["bash(rm *)"], "deny": ["bash(git push *)"]}`)
+	for _, tc := range []struct {
+		cmd        string
+		want, yolo Action
+	}{
+		{"sh -c 'git push'", Ask, Ask},
+		{"env git push", Ask, Ask},
+		{"echo origin | xargs git push", Ask, Ask},
+		{"node -e 'require(\"child_process\").execSync(\"git push\")'", Ask, Ask},
+		{"ls; make deploy", Ask, Ask},
+		{"echo $(sh -c x)", Ask, Ask},
+		{"GIT_EXTERNAL_DIFF=x git status", Ask, Ask}, // an assignment can make an allowed command run anything
+		{"echo $(FOO=1 ls)", Ask, Ask},
+		{"ls $HOME", Ask, Allow},
+		{"git status > out.txt", Ask, Allow},
+		{"echo $(git status)", Ask, Allow},
+		{"rm x", Ask, Allow}, // an ask rule knows the command
+		{"ls && cat a", Allow, Allow},
+		{"git push", Deny, Deny},
+	} {
+		p.Yolo = false
+		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.want {
+			t.Errorf("%s: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.want)
+		}
+		p.Yolo = true
+		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.yolo {
+			t.Errorf("yolo %s: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.yolo)
+		}
+	}
+
+	// Any deny rule makes it strict: bash could read the file read_file may not.
+	p = mustParse(t, `{"allow": ["bash(ls *)"], "deny": ["read_file(.env)"]}`)
+	p.Yolo = true
+	if got := p.Decide("bash", bash("cat .env")); got.Action != Ask {
+		t.Errorf("cat .env with a read_file deny: %s (%s), want ask", got.Action, got.Reason)
+	}
+	if got := p.Decide("write_file", json.RawMessage(`{"path": "a.txt", "content": ""}`)); got.Action != Allow {
+		t.Errorf("write_file under -yolo: %s (%s), want allow", got.Action, got.Reason)
+	}
+
+	// Without deny rules, -yolo runs everything.
+	p = mustParse(t, `{"allow": ["bash(ls *)"]}`)
+	p.Yolo = true
+	for _, cmd := range []string{"sh -c 'git push'", "FOO=1 make", "rm -rf build"} {
+		if got := p.Decide("bash", bash(cmd)); got.Action != Allow {
+			t.Errorf("no deny rules, yolo %s: %s (%s), want allow", cmd, got.Action, got.Reason)
 		}
 	}
 }
