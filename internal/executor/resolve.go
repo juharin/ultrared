@@ -24,6 +24,21 @@ func (l *Local) Resolve(_ context.Context, p string) (string, error) {
 		// is followed, and the kernel follows it first.
 		full = root + string(filepath.Separator) + p
 	}
+	real, err := resolveLocal(full, p, 0)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(root, real)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return filepath.ToSlash(real), nil
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+// resolveLocal returns the absolute path full leads to on this machine.
+// links counts the dangling links followed so far, to stop at a loop.
+func resolveLocal(full, p string, links int) (string, error) {
+	sep := string(filepath.Separator)
 	// The longest part that exists is resolved; the rest is kept as written.
 	// Parts are cut off as text: filepath.Dir would clean "link/.." away,
 	// and the kernel follows the link before it applies "..".
@@ -32,32 +47,39 @@ func (l *Local) Resolve(_ context.Context, p string) (string, error) {
 		if _, err := os.Lstat(existing); err == nil {
 			break
 		}
-		i := strings.LastIndexAny(existing, string(filepath.Separator)+"/")
+		i := strings.LastIndexAny(existing, sep+"/")
 		if i < 0 {
 			return "", fmt.Errorf("resolve %s: nothing in it exists", p)
 		}
 		parent := existing[:i]
 		if parent == "" || strings.HasSuffix(parent, ":") { // the root: / or C:\
-			parent += string(filepath.Separator)
+			parent += sep
 		}
 		if parent == existing {
 			return "", fmt.Errorf("resolve %s: nothing in it exists", p)
 		}
-		rest = existing[i+1:] + string(filepath.Separator) + rest
+		rest = existing[i+1:] + sep + rest
 		existing = parent
 	}
 	real, err := filepath.EvalSymlinks(existing)
 	if err != nil {
-		return "", err
+		// existing exists, so only its last part can be a link to nothing.
+		// A write through it creates the target, so follow it by hand.
+		target, lerr := os.Readlink(existing)
+		if lerr != nil || links >= 40 {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			target = existing[:strings.LastIndexAny(existing, sep+"/")+1] + target
+		}
+		if rest != "" {
+			target += sep + rest
+		}
+		return resolveLocal(target, p, links+1)
 	}
 	// The parts that don't exist yet are directories mkdir will make, so
 	// ".." among them is plain text.
-	real = filepath.Clean(real + string(filepath.Separator) + rest)
-	rel, err := filepath.Rel(root, real)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return filepath.ToSlash(real), nil
-	}
-	return filepath.ToSlash(rel), nil
+	return filepath.Clean(real + sep + rest), nil
 }
 
 // resolveScript prints the workspace root and where $1 really leads, both

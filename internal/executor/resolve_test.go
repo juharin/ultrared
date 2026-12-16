@@ -37,6 +37,11 @@ func resolveWorkspace(t *testing.T) (ws, outside string) {
 	must(os.Symlink(filepath.Join("..", "lib", "sub"), filepath.Join(ws, "src", "deep")))
 	must(os.MkdirAll(filepath.Join(outside, "sub"), 0o755))
 	must(os.Symlink(filepath.Join(outside, "sub"), filepath.Join(ws, "src", "farsub")))
+	// Dangling links: a write through one creates the target.
+	must(os.Symlink(filepath.Join(outside, "new"), filepath.Join(ws, "src", "dangle")))
+	must(os.Symlink("missing.go", filepath.Join(ws, "src", "dangle2")))
+	must(os.Symlink("dangle", filepath.Join(ws, "src", "dangle3")))
+	must(os.Symlink("loop", filepath.Join(ws, "src", "loop")))
 	return ws, outside
 }
 
@@ -55,6 +60,9 @@ func checkResolve(t *testing.T, ex Executor, outside string) {
 		{"src/deep/../../x", "x"},
 		{"src/farsub/../new.txt", outside + "/new.txt"},
 		{"src/out", outside + "/secret"},
+		{"src/dangle", outside + "/new"},
+		{"src/dangle3", outside + "/new"},
+		{"src/dangle2", "src/missing.go"},
 		{"src/far/new.txt", outside + "/new.txt"},
 		{"src/newdir/../../..", ""}, // leaves the workspace: an absolute path
 	} {
@@ -72,6 +80,13 @@ func checkResolve(t *testing.T, ex Executor, outside string) {
 		if got != tc.want {
 			t.Errorf("Resolve(%q) = %q, want %q", tc.path, got, tc.want)
 		}
+	}
+}
+
+func TestLocalResolveLoop(t *testing.T) {
+	ws, _ := resolveWorkspace(t)
+	if got, err := (&Local{Root: ws}).Resolve(context.Background(), "src/loop"); err == nil {
+		t.Errorf("Resolve(src/loop) = %q, want an error", got)
 	}
 }
 
@@ -117,13 +132,14 @@ func TestDockerResolve(t *testing.T) {
 		{"src/deep/../new.go", "lib/new.go"},
 		{"/workspace/src/deep/../new.go", "lib/new.go"},
 		{"/etc/passwd", "/etc/passwd"},
+		{"src/dangle2", "src/missing.go"},
 	} {
 		got, err := d.Resolve(context.Background(), tc.path)
 		if err != nil || got != tc.want {
 			t.Errorf("Resolve(%q) = %q, %v; want %q", tc.path, got, err, tc.want)
 		}
 	}
-	for _, p := range []string{"src/out", "src/far/new.txt", "src/newdir/../../..", "src/farsub/../new.txt"} {
+	for _, p := range []string{"src/out", "src/far/new.txt", "src/newdir/../../..", "src/farsub/../new.txt", "src/dangle", "src/dangle3"} {
 		got, err := d.Resolve(context.Background(), p)
 		if err != nil || got == "" || got[0] != '/' {
 			t.Errorf("Resolve(%q) = %q, %v; want an absolute path", p, got, err)
