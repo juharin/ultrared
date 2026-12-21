@@ -117,7 +117,7 @@ tasks:
       NAME: 'ultrared-serve-{{.PORT}}'
       FORWARD: >-
         const net = require("net");
-        net.createServer(c => { const a = net.connect({{.PORT}}, "app");
+        net.createServer(c => { const a = net.connect({{.PORT}}, "{{.NAME}}");
         c.pipe(a).pipe(c); a.on("error", () => c.destroy()); c.on("error", () => a.destroy()); })
         .listen({{.PORT}}, "0.0.0.0")
     preconditions:
@@ -134,7 +134,8 @@ tasks:
           exit 1
         fi
       - defer: docker rm -f {{.NAME}} {{.NAME}}-port >/dev/null 2>&1 || true
-      # The forwarder first: it looks the app up by name on each connection.
+      # The forwarder first: it looks the app up by its container name, unique
+      # per port, on each connection, so serves on different ports never mix.
       - >-
         docker run -d --rm --init --name {{.NAME}}-port
         -p 127.0.0.1:{{.PORT}}:{{.PORT}}
@@ -147,7 +148,7 @@ tasks:
       - ignore_error: true
         cmd: >-
           docker run --rm -i $([ -t 0 ] && echo -t) --init --name {{.NAME}}
-          --network {{.NET}} --network-alias app
+          --network {{.NET}}
           --cap-drop=ALL --security-opt=no-new-privileges
           --user "$(id -u):$(id -g)"
           -v "$(cd "{{.DIR}}" && pwd):/workspace" -w "/workspace/{{.APP}}"
