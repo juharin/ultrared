@@ -697,3 +697,35 @@ func TestHereDocuments(t *testing.T) {
 		}
 	}
 }
+
+// A # at the start of a word starts a comment, up to the end of the line,
+// as in the shell. Codex review: cat # <<EOF took the comment's <<EOF for
+// a here-document and skipped the git push on the next line.
+func TestComments(t *testing.T) {
+	p := mustParse(t, `{"allow": ["bash(cat *)", "bash(ls *)"], "deny": ["bash(git push *)"]}`)
+	for _, tc := range []struct {
+		cmd        string
+		want, yolo Action
+	}{
+		{"cat # <<EOF\ngit push origin main\nEOF", Deny, Deny},
+		{"ls #comment\ngit push", Deny, Deny},
+		{"#!/bin/sh\ngit push", Deny, Deny},
+		{"git push # pushes", Deny, Deny},
+		{"cat <<EOF # a comment after the marker\nbody\nEOF\ngit push", Deny, Deny},
+		{"ls # ; git push", Allow, Allow},   // all comment: the shell runs only ls
+		{"ls # $(git push)", Allow, Allow},  // the same
+		{"ls a#b", Allow, Allow},            // mid-word, # is a letter
+		{"echo '#' ; git push", Deny, Deny}, // quoted, # is a letter
+		{"ls \\# ; git push", Deny, Deny},   // escaped too
+		{"ls ${#x}", Ask, Allow},            // ${#x} is a length, not a comment
+	} {
+		p.Yolo = false
+		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.want {
+			t.Errorf("%q: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.want)
+		}
+		p.Yolo = true
+		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.yolo {
+			t.Errorf("yolo %q: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.yolo)
+		}
+	}
+}

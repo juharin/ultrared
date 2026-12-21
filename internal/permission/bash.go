@@ -173,6 +173,16 @@ func splitCommand(cmd string) (parts [][]shellWord, problems []string) {
 			next = rs[i+1]
 		}
 		switch c {
+		case '#':
+			if inCur { // mid-word, # is a letter: a#b
+				add("#", "#")
+				break
+			}
+			// A comment, to the end of the line, as in the shell. The
+			// newline still ends the part (and starts here-document bodies).
+			for i+1 < len(rs) && rs[i+1] != '\n' {
+				i++
+			}
 		case ' ', '\t', '\r':
 			endWord()
 		case '\n':
