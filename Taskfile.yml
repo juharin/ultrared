@@ -142,7 +142,8 @@ tasks:
         msg: 'PORT must be a number from 1 to 65535'
       - sh: '[ -d "$SERVE_DIR/$SERVE_APP" ]'
         msg: 'No such app directory in the workspace. APP is a directory in it, e.g. APP=workout-timer'
-      - sh: '! docker container inspect {{.NAME}} {{.NAME}}-port >/dev/null 2>&1 && ! docker volume inspect {{.NAME}}-sock >/dev/null 2>&1'
+      # One name per inspect: with two, it fails when either is missing.
+      - sh: '! docker container inspect {{.NAME}} >/dev/null 2>&1 && ! docker container inspect {{.NAME}}-port >/dev/null 2>&1 && ! docker volume inspect {{.NAME}}-sock >/dev/null 2>&1'
         msg: 'Something is already served on port {{.PORT}} ({{.NAME}}). Stop it, or pick another PORT='
     cmds:
       - >-
