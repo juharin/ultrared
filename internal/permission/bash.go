@@ -325,13 +325,33 @@ func splitCommand(cmd string) (parts [][]shellWord, problems []string) {
 				for j < len(rs) && (rs[j] == ' ' || rs[j] == '\t') {
 					j++
 				}
+				// The delimiter is one shell word, and quotes may hold
+				// spaces: <<'END DOC' ends at a line "END DOC".
 				var delim []rune
-				for ; j < len(rs) && !strings.ContainsRune(" \t\n;&|<>()", rs[j]); j++ {
-					switch rs[j] {
-					case '\'', '"', '\\':
+			word:
+				for ; j < len(rs); j++ {
+					switch r := rs[j]; {
+					case r == '\'' || r == '"':
 						d.quoted = true
+						for j++; j < len(rs) && rs[j] != r; j++ {
+							if r == '"' && rs[j] == '\\' && j+1 < len(rs) && strings.ContainsRune("$`\"\\", rs[j+1]) {
+								j++
+							}
+							delim = append(delim, rs[j])
+						}
+						if j == len(rs) {
+							flag("an unclosed quote")
+						}
+					case r == '\\':
+						d.quoted = true
+						if j+1 < len(rs) {
+							j++
+							delim = append(delim, rs[j])
+						}
+					case strings.ContainsRune(" \t\n;&|<>()", r):
+						break word
 					default:
-						delim = append(delim, rs[j])
+						delim = append(delim, r)
 					}
 				}
 				d.delim = string(delim)

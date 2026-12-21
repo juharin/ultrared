@@ -631,6 +631,24 @@ func TestAllow(t *testing.T) {
 	}
 }
 
+// When parsing hits something unclosed, the shell may read the command
+// differently from the splitter, so with deny rules it asks even under
+// -yolo.
+func TestUnclosedAsksUnderYolo(t *testing.T) {
+	p := mustParse(t, `{"allow": ["bash(cat *)"], "deny": ["bash(git push *)"]}`)
+	p.Yolo = true
+	for _, cmd := range []string{"cat 'abc\ngit push", "cat \"abc\ngit push", "cat $(ls", "cat <<EOF\nx"} {
+		if got := p.Decide("bash", bash(cmd)); got.Action != Ask {
+			t.Errorf("yolo %q: %s (%s), want ask", cmd, got.Action, got.Reason)
+		}
+	}
+	p = mustParse(t, `{"allow": ["bash(cat *)"]}`) // no deny rules: -yolo runs it
+	p.Yolo = true
+	if got := p.Decide("bash", bash("cat 'abc")); got.Action != Allow {
+		t.Errorf("yolo without deny rules: %s (%s), want allow", got.Action, got.Reason)
+	}
+}
+
 // A here-document's body is input, not commands: rules don't read it as
 // commands, but what it can run (an unquoted body's $(...) and backticks)
 // still counts. Session f71ed7d73a3e's cat > src/sound.js <<'EOF' got the
@@ -653,10 +671,16 @@ func TestHereDocuments(t *testing.T) {
 		{"cat <<A <<B\na\nA\ngit push\nB\nls", Ask, Allow, ""},      // two bodies, in order
 		{"cat <<EOF\n$(git push)\nEOF", Deny, Deny, ""},             // unquoted: $(...) runs
 		{"cat <<EOF\n`git push`\nEOF", Deny, Deny, ""},
-		{"cat <<'EOF'\n$(git push)\nEOF", Ask, Allow, ""}, // quoted: plain text
-		{"cat <<EOF\nno end", Ask, Allow, "unclosed here-document"},
-		{"cat 0<<EOF\nx\nEOF", Ask, Allow, ""}, // an fd before <<
-		{"cat <<< 'git push'", Ask, Allow, ""}, // a here-string, not a here-document
+		{"cat <<'EOF'\n$(git push)\nEOF", Ask, Allow, ""},         // quoted: plain text
+		{"cat <<EOF\nno end", Ask, Ask, "unclosed here-document"}, // parsing failed: asks even with -yolo
+		// A quoted delimiter may hold spaces: the body ends at the whole of it.
+		{"cat <<'END DOC'\ntext\nEND DOC\ngit push origin main", Deny, Deny, ""},
+		{"cat <<\"A B\"\nx\nA B\ngit push", Deny, Deny, ""},
+		{"cat <<A\\ B\nx\nA B\ngit push", Deny, Deny, ""},
+		{"cat <<'A'B\"C\"\nx\nABC\ngit push", Deny, Deny, ""},
+		{"cat <<'END DOC'\nEND\ngit push\nEND DOC", Ask, Allow, ""}, // END alone doesn't end it
+		{"cat 0<<EOF\nx\nEOF", Ask, Allow, ""},                      // an fd before <<
+		{"cat <<< 'git push'", Ask, Allow, ""},                      // a here-string, not a here-document
 		{"git push <<EOF\nx\nEOF", Deny, Deny, ""},
 	} {
 		p.Yolo = false

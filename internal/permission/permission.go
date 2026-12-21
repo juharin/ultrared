@@ -44,8 +44,9 @@
 // Deny rules match commands as written, so a wrapper (sh -c '...', env,
 // xargs, node -e) gets past them. That is why -yolo is stricter when there
 // are deny rules: it then skips asking for a bash command only if allow or
-// ask rules match every part and nothing in front assigns a variable
-// (GIT_EXTERNAL_DIFF=... can make an allowed git diff run anything). Deny
+// ask rules match every part, nothing in front assigns a variable
+// (GIT_EXTERNAL_DIFF=... can make an allowed git diff run anything) and
+// nothing is left unclosed (the shell may read such a command differently). Deny
 // then holds as far as the allow rules are narrow: git * allows
 // git -C . push, and npm test runs whatever package.json says. Rules are a
 // guard rail; the sandbox is the boundary.
@@ -402,7 +403,12 @@ func (p *Policy) decideBash(command string) Decision {
 	// part: an unknown command (sh -c, env, node -e) could run a denied one,
 	// and an assignment can make a known command run anything
 	// (GIT_EXTERNAL_DIFF=... git diff).
-	firm := p.hasDeny() && slices.Contains(problems, "a variable assignment")
+	// So can something left unclosed (a quote, a substitution, a
+	// here-document): the shell may then read the command differently, and
+	// a part the splitter missed could be a denied one.
+	firm := p.hasDeny() && slices.ContainsFunc(problems, func(s string) bool {
+		return s == "a variable assignment" || strings.HasPrefix(s, "an unclosed")
+	})
 	var allowedBy []string
 	ask, maybeDenied := "", ""
 	for _, words := range parts {
