@@ -124,7 +124,15 @@ tasks:
       - sh: '[ -d "{{.DIR}}/{{.APP}}" ]'
         msg: 'No app at {{.DIR}}/{{.APP}}. APP is a directory in the workspace, e.g. APP=workout-timer'
     cmds:
-      - docker network inspect {{.NET}} >/dev/null 2>&1 || docker network create --internal {{.NET}} >/dev/null
+      # Reuse the network only if it is internal: one by that name with a
+      # route out would give the app the network it must not have.
+      - |
+        internal=$(docker network inspect -f '{{"{{.Internal}}"}}' {{.NET}} 2>/dev/null) ||
+          { docker network create --internal {{.NET}} >/dev/null && internal=true; }
+        if [ "$internal" != true ]; then
+          echo "Docker network {{.NET}} exists but is not internal, so the app would get a network. Remove it (docker network rm {{.NET}}) and try again." >&2
+          exit 1
+        fi
       - defer: docker rm -f {{.NAME}} {{.NAME}}-port >/dev/null 2>&1 || true
       # The forwarder first: it looks the app up by name on each connection.
       - >-
