@@ -299,9 +299,10 @@ func commandPattern(values []string) string {
 // "always allow" may cover all their uses. Left out on purpose: sort and
 // uniq (-o and a second file write), find (-delete, -exec), sed (-i), awk
 // (system()), rg (--pre runs a program), date (-s), file (-C writes),
-// tree (-o writes), env and xargs (they run commands).
+// tree (-o writes), env and xargs (they run commands), and cd, which
+// changes where the commands after it run.
 var readOnly = map[string]bool{
-	"cd": true, "pwd": true, "ls": true, "cat": true, "head": true, "tail": true,
+	"pwd": true, "ls": true, "cat": true, "head": true, "tail": true,
 	"wc": true, "grep": true, "egrep": true, "fgrep": true, "echo": true,
 	"printf": true, "which": true, "stat": true, "du": true, "df": true,
 	"diff": true, "basename": true, "dirname": true, "realpath": true,
