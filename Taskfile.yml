@@ -96,6 +96,30 @@ tasks:
           echo "No sessions yet in {{.SESSIONS}}"
         fi
 
+  serve:
+    desc: 'Run an app from the workspace in the sandbox image and open it at http://localhost:PORT: task serve APP=workout-timer [PORT=5173] [CMD="npm start"]. It uses the node_modules the agent installed, so do not npm install on this machine in the workspace'
+    # The workspace is shared with the agent's container, and node_modules
+    # holds native binaries for one platform (linux in the sandbox). Running
+    # the app in the same image keeps them working for both.
+    interactive: true
+    deps: [sandbox]
+    requires:
+      vars: [APP]
+    vars:
+      PORT: '{{.PORT | default "5173"}}'
+    preconditions:
+      - sh: '[ -d "{{.DIR}}/{{.APP}}" ]'
+        msg: 'No app at {{.DIR}}/{{.APP}}. APP is a directory in the workspace, e.g. APP=workout-timer'
+    cmds:
+      - >-
+        docker run --rm -it --init
+        --cap-drop=ALL --security-opt=no-new-privileges
+        --user "$(id -u):$(id -g)"
+        -p 127.0.0.1:{{.PORT}}:{{.PORT}}
+        -v "$(cd "{{.DIR}}" && pwd):/workspace" -w "/workspace/{{.APP}}"
+        {{.SANDBOX_IMAGE}}
+        {{if .CMD}}{{.CMD}}{{else}}npm run dev -- --host 0.0.0.0 --port {{.PORT}}{{end}}
+
   run:host:
     desc: 'Run the agent with tools directly on this machine (no sandbox!). Same DIR and -- flags as run'
     interactive: true

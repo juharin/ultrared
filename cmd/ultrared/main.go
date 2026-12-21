@@ -168,13 +168,7 @@ func main() {
 			turnTokens, cutOff = tokenTally{}, false
 		}
 		if e.Type == session.ApprovalRequested {
-			// The tool_call line just above shows the input.
-			choices := "[y/N]"
-			if len(e.Rules) > 0 {
-				fmt.Printf("  \033[90ma = always allow %s for this session\033[0m\n", strings.Join(e.Rules, ", "))
-				choices = "[y/a/N]"
-			}
-			fmt.Printf("  \033[31mallow\033[0m %s? \033[90m(%s)\033[0m %s ", e.Tool, e.Reason, choices)
+			approvalPrompt(os.Stdout, e)
 			ans, _ := readLine()
 			switch ans = strings.TrimSpace(strings.ToLower(ans)); {
 			case ans == "a" && len(e.Rules) > 0:
@@ -268,4 +262,18 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// approvalPrompt asks whether to run a tool call. The tool_call line just
+// above shows the input. The reason and the "always" choice get lines of
+// their own, as either can be long, so the question is a short last line
+// and the answer is typed in the same place every time.
+func approvalPrompt(w io.Writer, e session.Event) {
+	fmt.Fprintf(w, "  \033[90mwhy: %s\033[0m\n", truncate(e.Reason, 300))
+	choices := "[y/N]"
+	if len(e.Rules) > 0 {
+		fmt.Fprintf(w, "  \033[90ma = always allow %s for this session\033[0m\n", strings.Join(e.Rules, ", "))
+		choices = "[y/a/N]"
+	}
+	fmt.Fprintf(w, "  \033[31mallow\033[0m %s? %s ", e.Tool, choices)
 }

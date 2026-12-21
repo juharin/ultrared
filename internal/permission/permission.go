@@ -30,8 +30,10 @@
 // A bash command is split at ;, &, &&, ||, | and newlines, and it is allowed
 // only if every part is. Things rules can't vet keep it from being allowed:
 // command substitution, variable expansion ($x, ${x}, $1), redirects other
-// than to /dev/null or between output streams, subshells, variable
-// assignments and a variable as the command. A word the shell expands ($x,
+// than to /dev/null or between output streams, here-documents, subshells,
+// variable assignments and a variable as the command. A here-document's
+// body is input, not commands, but the $(...) and backticks an unquoted
+// one expands are split out like any others. A word the shell expands ($x,
 // a glob, a brace) may become any words; if the command could then match a
 // deny rule, it asks, and -yolo doesn't turn that ask into an allow.
 // The commands inside $(...), backticks, <(...) and subshells are split out
@@ -437,7 +439,7 @@ func (p *Policy) decideBash(command string) Decision {
 	case problem != "" && ask == "" && hasBare && bare.Action == Allow:
 		return Decision{Action: Allow, Reason: bare.String()}
 	case problem != "":
-		return Decision{Action: Ask, Reason: problem + ", which rules can't check", firm: firm}
+		return Decision{Action: Ask, Reason: strings.Join(problems, ", ") + ", which rules can't check", firm: firm}
 	case ask != "":
 		return Decision{Action: Ask, Reason: ask, firm: firm}
 	case len(allowedBy) == 0:
