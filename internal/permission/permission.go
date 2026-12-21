@@ -274,12 +274,16 @@ func (p *Policy) candidates(tool string, input json.RawMessage) []string {
 	return nil
 }
 
-// commandPattern is the bash pattern to suggest for a command's words: the
-// command and its subcommand followed by *, like "go test *", when the
-// second word is a plain subcommand, and the exact words otherwise, so that
-// "rm -rf build" doesn't become "rm *". "" if a word can't be written in a
-// pattern (it has a space, a quote or a glob character).
+// commandPattern is the bash pattern to suggest for a command's words.
+// A command that only reads, whatever its arguments, gets "ls *". Others
+// get the command and its subcommand followed by *, like "go test *", when
+// the second word is a plain subcommand, and the exact words otherwise, so
+// that "rm -rf build" doesn't become "rm *". "" if a word can't be written
+// in a pattern (it has a space, a quote or a glob character).
 func commandPattern(values []string) string {
+	if readOnly[values[0]] {
+		return values[0] + " *"
+	}
 	for _, w := range values {
 		if w == "" || strings.ContainsAny(w, "*?[]{}()\\\"' \t\n") {
 			return ""
@@ -289,6 +293,20 @@ func commandPattern(values []string) string {
 		return values[0] + " " + values[1] + " *"
 	}
 	return strings.Join(values, " ")
+}
+
+// readOnly are commands that only read and print, with any arguments, so
+// "always allow" may cover all their uses. Left out on purpose: sort and
+// uniq (-o and a second file write), find (-delete, -exec), sed (-i), awk
+// (system()), rg (--pre runs a program), date (-s), file (-C writes),
+// tree (-o writes), env and xargs (they run commands).
+var readOnly = map[string]bool{
+	"cd": true, "pwd": true, "ls": true, "cat": true, "head": true, "tail": true,
+	"wc": true, "grep": true, "egrep": true, "fgrep": true, "echo": true,
+	"printf": true, "which": true, "stat": true, "du": true, "df": true,
+	"diff": true, "basename": true, "dirname": true, "realpath": true,
+	"readlink": true, "true": true, "false": true, "whoami": true, "id": true,
+	"uname": true,
 }
 
 var subcommand = regexp.MustCompile(`^[a-z][a-z0-9_:-]*$`)

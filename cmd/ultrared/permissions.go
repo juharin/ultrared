@@ -21,7 +21,7 @@ func loadPolicy(file, configDir, workspace string, tools []string) (*permission.
 	if file == "" {
 		file = filepath.Join(configDir, "ultrared", "permissions.json")
 		if _, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) {
-			return permission.Default(), "no rules file (" + file + "): read_file inside the workspace runs, everything else asks", nil
+			return permission.Default(), "no rules file (" + file + "): read_file inside the workspace runs, everything else asks. To start, copy permissions.example.json there", nil
 		}
 	}
 	data, err := os.ReadFile(file)

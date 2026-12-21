@@ -519,15 +519,17 @@ func TestSuggest(t *testing.T) {
 		{"bash", bash("python3 x.py"), []string{"bash(python3 x.py)"}},
 		{"bash", bash("./run.sh --fast"), []string{"bash(./run.sh --fast)"}},
 		{"bash", bash("make"), []string{"bash(make)"}},
-		{"bash", bash("rm -rf build"), nil},     // an ask rule: an allow can't override it
-		{"bash", bash("ls $HOME"), nil},         // expansion: rules can't allow it
-		{"bash", bash("FOO=1 make"), nil},       // an assignment
-		{"bash", bash("git $x origin"), nil},    // could be a denied command
-		{"bash", bash("echo 'a b'"), nil},       // a word with a space: no rule says it
-		{"bash", bash("sh -c 'git push'"), nil}, // the same
-		{"bash", bash("grep -r '*.go' ."), nil}, // a * in a word would be a glob
-		{"bash", bash("git push"), nil},         // denied
-		{"bash", bash("ls"), nil},               // allowed already
+		{"bash", bash("rm -rf build"), nil},                    // an ask rule: an allow can't override it
+		{"bash", bash("ls $HOME"), nil},                        // expansion: rules can't allow it
+		{"bash", bash("FOO=1 make"), nil},                      // an assignment
+		{"bash", bash("git $x origin"), nil},                   // could be a denied command
+		{"bash", bash("echo 'a b'"), []string{"bash(echo *)"}}, // read-only: any arguments
+		{"bash", bash("make 'a b'"), nil},                      // a word with a space: no rule says it
+		{"bash", bash("sh -c 'git push'"), nil},                // the same
+		{"bash", bash("grep -r '*.go' ."), []string{"bash(grep *)"}},
+		{"bash", bash("make '*.go'"), nil}, // a * in a word would be a glob
+		{"bash", bash("git push"), nil},    // denied
+		{"bash", bash("ls"), nil},          // allowed already
 		{"write_file", file("docs/a.md"), []string{"write_file(docs/**)"}},
 		{"write_file", file("docs/sub/a.md"), []string{"write_file(docs/sub/**)"}},
 		{"write_file", file("notes.md"), []string{"write_file(notes.md)"}},
@@ -552,6 +554,37 @@ func TestSuggest(t *testing.T) {
 	}
 	if d := p.Decide("write_file", file("src/out")); d.Suggest != nil {
 		t.Errorf("src/out leading outside: suggest %q, want none", d.Suggest)
+	}
+}
+
+// Commands that only read get "cmd *": an exact rule like "ls -la" would
+// hardly ever match again, and their arguments are paths, not subcommands.
+// Session f71ed7d73a3e asked for ls, cd, head and wc again and again.
+func TestSuggestReadOnly(t *testing.T) {
+	p := mustParse(t, `{"deny": ["bash(git push *)"]}`)
+	for _, tc := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"ls -la", []string{"bash(ls *)"}},
+		{"ls kanban devsite", []string{"bash(ls *)"}}, // not a subcommand
+		{"cd /workspace", []string{"bash(cd *)"}},
+		{"cd /workspace/kanban && ls node_modules | wc -l", []string{"bash(cd *)", "bash(ls *)", "bash(wc *)"}},
+		{"head -30 src/App.test.jsx", []string{"bash(head *)"}},
+		{"cat kanban/package.json", []string{"bash(cat *)"}},
+		{"pwd", []string{"bash(pwd *)"}},
+		// Not read-only: kept exact, or command and subcommand.
+		{"rm -rf build", []string{"bash(rm -rf build)"}},
+		{"sort -o out.txt in.txt", []string{"bash(sort -o out.txt in.txt)"}}, // sort -o writes
+		{"find . -delete", []string{"bash(find . -delete)"}},
+		{"sed -i x a.txt", []string{"bash(sed -i x a.txt)"}},
+		{"rg --pre ./x foo", []string{"bash(rg --pre ./x foo)"}}, // --pre runs a program
+		{"go test ./...", []string{"bash(go test *)"}},
+	} {
+		d := p.Decide("bash", bash(tc.cmd))
+		if !slices.Equal(d.Suggest, tc.want) {
+			t.Errorf("%s: suggest %q, want %q (%s: %s)", tc.cmd, d.Suggest, tc.want, d.Action, d.Reason)
+		}
 	}
 }
 
