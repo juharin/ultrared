@@ -109,10 +109,20 @@ tasks:
     # app's localhost port; a second container publishes the port and
     # FORWARD connects it to the socket. That one runs only FORWARD and
     # never sees the workspace.
+    #
+    # APP, DIR and CMD reach the shell only as environment variables, never
+    # pasted into a command, so a quote in them can't run anything here;
+    # CMD is a command line for the shell inside the app's container. PORT
+    # is pasted (into names and the forwarders), so it is checked first.
     interactive: true
     deps: [sandbox]
     requires:
       vars: [APP]
+    env:
+      SERVE_APP: '{{.APP}}'
+      SERVE_DIR: '{{.DIR}}'
+      SERVE_PORT: '{{.PORT | default "5173"}}'
+      SERVE_CMD: '{{.CMD}}'
     vars:
       PORT: '{{.PORT | default "5173"}}'
       NAME: 'ultrared-serve-{{.PORT}}'
@@ -127,17 +137,22 @@ tasks:
         c.pipe(a).pipe(c); a.on("error", () => c.destroy()); c.on("error", () => a.destroy()); })
         .listen({{.PORT}}, "0.0.0.0")
     preconditions:
-      - sh: '[ -d "{{.DIR}}/{{.APP}}" ]'
-        msg: 'No app at {{.DIR}}/{{.APP}}. APP is a directory in the workspace, e.g. APP=workout-timer'
-      # Checked before anything starts, so the cleanup below only ever
-      # removes this run's containers, not those of a serve already running.
+      # First, before anything pastes PORT into a command.
+      - sh: 'case "$SERVE_PORT" in ""|*[!0-9]*) exit 1;; esac; [ "$SERVE_PORT" -ge 1 ] && [ "$SERVE_PORT" -le 65535 ]'
+        msg: 'PORT must be a number from 1 to 65535'
+      - sh: '[ -d "$SERVE_DIR/$SERVE_APP" ]'
+        msg: 'No such app directory in the workspace. APP is a directory in it, e.g. APP=workout-timer'
       - sh: '! docker container inspect {{.NAME}} {{.NAME}}-port >/dev/null 2>&1 && ! docker volume inspect {{.NAME}}-sock >/dev/null 2>&1'
         msg: 'Something is already served on port {{.PORT}} ({{.NAME}}). Stop it, or pick another PORT='
     cmds:
-      - defer: docker rm -f {{.NAME}} {{.NAME}}-port >/dev/null 2>&1; docker volume rm {{.NAME}}-sock >/dev/null 2>&1 || true
       - >-
         docker volume create --opt type=tmpfs --opt device=tmpfs
         --opt o=uid=$(id -u),gid=$(id -g),mode=0700 {{.NAME}}-sock >/dev/null
+      # The forwarder's name is the lock for this port: docker run refuses a
+      # name in use, so of two serves started at once only one gets past
+      # here. The cleanup is set up only after that, so the one that loses
+      # leaves the winner's containers alone. (Its volume rm fails while the
+      # winner's forwarder uses the volume.)
       - >-
         docker run -d --rm --init --name {{.NAME}}-port
         -p 127.0.0.1:{{.PORT}}:{{.PORT}}
@@ -145,6 +160,8 @@ tasks:
         --pids-limit=64 --memory=128m --cpus=1
         --user "$(id -u):$(id -g)" -v {{.NAME}}-sock:/sock
         {{.SANDBOX_IMAGE}} node -e '{{.FORWARD}}' >/dev/null
+        || { docker volume rm {{.NAME}}-sock >/dev/null 2>&1; exit 1; }
+      - defer: docker rm -f {{.NAME}} {{.NAME}}-port >/dev/null 2>&1; docker volume rm {{.NAME}}-sock >/dev/null 2>&1 || true
       - 'echo "Open http://localhost:{{.PORT}} (the app has no network). Ctrl-C stops it."'
       # In the foreground, so Ctrl-C reaches docker run, which stops the app.
       # Stopping it is the normal way out, not a failure.
@@ -155,10 +172,11 @@ tasks:
           --cap-drop=ALL --security-opt=no-new-privileges
           --pids-limit=512 --memory=2g --cpus=2
           --user "$(id -u):$(id -g)"
-          -v "$(cd "{{.DIR}}" && pwd):/workspace" -w "/workspace/{{.APP}}"
+          -v "$(cd "$SERVE_DIR" && pwd):/workspace" -w "/workspace/$SERVE_APP"
           -v {{.NAME}}-sock:/sock -e ULTRARED_BRIDGE='{{.BRIDGE}}'
+          -e SERVE_CMD="${SERVE_CMD:-npm run dev -- --host 127.0.0.1 --port $SERVE_PORT}"
           {{.SANDBOX_IMAGE}}
-          sh -c 'node -e "$ULTRARED_BRIDGE" & exec {{if .CMD}}{{.CMD}}{{else}}npm run dev -- --host 127.0.0.1 --port {{.PORT}}{{end}}'
+          sh -c 'node -e "$ULTRARED_BRIDGE" & eval "exec $SERVE_CMD"'
 
   run:host:
     desc: 'Run the agent with tools directly on this machine (no sandbox!). Same DIR and -- flags as run'
