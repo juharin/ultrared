@@ -97,28 +97,54 @@ tasks:
         fi
 
   serve:
-    desc: 'Run an app from the workspace in the sandbox image and open it at http://localhost:PORT: task serve APP=workout-timer [PORT=5173] [CMD="npm start"]. It uses the node_modules the agent installed, so do not npm install on this machine in the workspace'
+    desc: 'Run an app from the workspace in the sandbox image and open it at http://localhost:PORT: task serve APP=workout-timer [PORT=5173] [CMD="npm start"]. The app has no network; it uses the node_modules the agent installed, so do not npm install on this machine in the workspace'
     # The workspace is shared with the agent's container, and node_modules
     # holds native binaries for one platform (linux in the sandbox). Running
     # the app in the same image keeps them working for both.
+    #
+    # The app is model-written code, so like the agent's container it gets
+    # no network: it runs on an internal Docker network, which has no route
+    # out. Docker can't publish a port from such a network, so a second
+    # container, on both networks, forwards the port. It runs only the
+    # forwarder below, never workspace code.
     interactive: true
     deps: [sandbox]
     requires:
       vars: [APP]
     vars:
       PORT: '{{.PORT | default "5173"}}'
+      NET: ultrared-serve
+      NAME: 'ultrared-serve-{{.PORT}}'
+      FORWARD: >-
+        const net = require("net");
+        net.createServer(c => { const a = net.connect({{.PORT}}, "app");
+        c.pipe(a).pipe(c); a.on("error", () => c.destroy()); c.on("error", () => a.destroy()); })
+        .listen({{.PORT}}, "0.0.0.0")
     preconditions:
       - sh: '[ -d "{{.DIR}}/{{.APP}}" ]'
         msg: 'No app at {{.DIR}}/{{.APP}}. APP is a directory in the workspace, e.g. APP=workout-timer'
     cmds:
+      - docker network inspect {{.NET}} >/dev/null 2>&1 || docker network create --internal {{.NET}} >/dev/null
+      - defer: docker rm -f {{.NAME}} {{.NAME}}-port >/dev/null 2>&1 || true
+      # The forwarder first: it looks the app up by name on each connection.
       - >-
-        docker run --rm -it --init
-        --cap-drop=ALL --security-opt=no-new-privileges
-        --user "$(id -u):$(id -g)"
+        docker run -d --rm --init --name {{.NAME}}-port
         -p 127.0.0.1:{{.PORT}}:{{.PORT}}
-        -v "$(cd "{{.DIR}}" && pwd):/workspace" -w "/workspace/{{.APP}}"
-        {{.SANDBOX_IMAGE}}
-        {{if .CMD}}{{.CMD}}{{else}}npm run dev -- --host 0.0.0.0 --port {{.PORT}}{{end}}
+        --cap-drop=ALL --security-opt=no-new-privileges --user "$(id -u):$(id -g)"
+        {{.SANDBOX_IMAGE}} node -e '{{.FORWARD}}' >/dev/null
+      - docker network connect {{.NET}} {{.NAME}}-port
+      - 'echo "Open http://localhost:{{.PORT}} (the app has no network). Ctrl-C stops it."'
+      # In the foreground, so Ctrl-C reaches docker run, which stops the app.
+      # Stopping it is the normal way out, not a failure.
+      - ignore_error: true
+        cmd: >-
+          docker run --rm -i $([ -t 0 ] && echo -t) --init --name {{.NAME}}
+          --network {{.NET}} --network-alias app
+          --cap-drop=ALL --security-opt=no-new-privileges
+          --user "$(id -u):$(id -g)"
+          -v "$(cd "{{.DIR}}" && pwd):/workspace" -w "/workspace/{{.APP}}"
+          {{.SANDBOX_IMAGE}}
+          {{if .CMD}}{{.CMD}}{{else}}npm run dev -- --host 0.0.0.0 --port {{.PORT}}{{end}}
 
   run:host:
     desc: 'Run the agent with tools directly on this machine (no sandbox!). Same DIR and -- flags as run'
