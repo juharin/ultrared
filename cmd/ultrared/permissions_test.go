@@ -111,7 +111,8 @@ func TestExampleRules(t *testing.T) {
 	}
 	for cmd, want := range map[string]permission.Action{
 		"go test ./... 2>&1 | tail -20": permission.Allow,
-		"cd web && npm test":            permission.Allow,
+		"npm test --prefix web":         permission.Allow,
+		"cd web && npm test":            permission.Ask, // cd would let the next command run anywhere
 		"git push":                      permission.Deny,
 		"rm -rf node_modules":           permission.Ask,
 	} {
