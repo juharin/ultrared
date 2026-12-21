@@ -79,3 +79,14 @@ func newSessionID() string {
 	}
 	return hex.EncodeToString(b)
 }
+
+// sessionRules lists the rules "always allow" answers added in a session.
+func sessionRules(events []session.Event) []string {
+	var rules []string
+	for _, e := range events {
+		if e.Type == session.ApprovalResolved {
+			rules = append(rules, e.Rules...)
+		}
+	}
+	return rules
+}

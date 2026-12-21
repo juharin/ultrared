@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/juharin/ultrared/internal/session"
@@ -39,5 +40,19 @@ func TestResumeAfterTornWrite(t *testing.T) {
 	f.Close()
 	if len(events) != 2 || events[1].Type != session.TurnDone {
 		t.Fatalf("second resume: got %+v", events)
+	}
+}
+
+func TestSessionRules(t *testing.T) {
+	yes := true
+	events := []session.Event{
+		{Type: session.ApprovalRequested, Rules: []string{"bash(make)"}}, // offered, not taken
+		{Type: session.ApprovalResolved, Approved: &yes},
+		{Type: session.ApprovalResolved, Approved: &yes, Rules: []string{"bash(go test *)"}},
+		{Type: session.ApprovalResolved, Approved: &yes, Rules: []string{"edit_file(src/**)"}},
+	}
+	got := sessionRules(events)
+	if want := []string{"bash(go test *)", "edit_file(src/**)"}; !slices.Equal(got, want) {
+		t.Errorf("sessionRules = %q, want %q", got, want)
 	}
 }

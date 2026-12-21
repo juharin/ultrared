@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -422,6 +423,103 @@ func TestPermitDeny(t *testing.T) {
 	out, _ := find(events, session.ToolResult, "t1")
 	if !out.IsError || !strings.Contains(out.Output, "deny edit_file(*.txt)") {
 		t.Errorf("tool_result t1 = %+v, want an error naming the rule", out)
+	}
+}
+
+// "Always allow" approves the call and adds the rules it suggested for the
+// rest of the session, through Grant; approval_resolved records them.
+func TestApprovalAlways(t *testing.T) {
+	dir := workspace(t)
+	a := newAgent(fakeAnthropic(t, "x = 2"), &executor.Local{Root: dir})
+	suggest := []string{"edit_file(*.txt)"}
+	a.Permit = func(tool string, _ json.RawMessage) permission.Decision {
+		if tool == "edit_file" {
+			return permission.Decision{Action: permission.Ask, Reason: "no rule matches", Suggest: suggest}
+		}
+		return permission.Decision{Action: permission.Allow, Reason: "test"}
+	}
+	var granted []string
+	a.Grant = func(rules []string) error { granted = append(granted, rules...); return nil }
+	var events []session.Event
+	a.Emit = func(e session.Event) {
+		events = append(events, e)
+		if e.Type == session.ApprovalRequested {
+			if err := a.ResolveAlways(e.ToolUseID); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if err := a.Send(context.Background(), "set x to 2"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fileA(t, dir); got != "x = 2" {
+		t.Fatalf("file not edited, got %q", got)
+	}
+	req, _ := find(events, session.ApprovalRequested, "t1")
+	if !slices.Equal(req.Rules, suggest) {
+		t.Errorf("approval_requested rules = %q, want %q", req.Rules, suggest)
+	}
+	res, _ := find(events, session.ApprovalResolved, "t1")
+	if res.Approved == nil || !*res.Approved || !slices.Equal(res.Rules, suggest) {
+		t.Errorf("approval_resolved = %+v, want approved with rules %q", res, suggest)
+	}
+	if !slices.Equal(granted, suggest) {
+		t.Errorf("granted %q, want %q", granted, suggest)
+	}
+}
+
+// Without suggested rules there is nothing to always allow: ResolveAlways
+// fails and the request still waits for an answer.
+func TestResolveAlwaysWithoutRules(t *testing.T) {
+	dir := workspace(t)
+	a := newAgent(fakeAnthropic(t, "x = 2"), &executor.Local{Root: dir})
+	a.Permit = approveEdits
+	a.Grant = func([]string) error { t.Error("Grant called"); return nil }
+	var events []session.Event
+	a.Emit = func(e session.Event) {
+		events = append(events, e)
+		if e.Type == session.ApprovalRequested {
+			if err := a.ResolveAlways(e.ToolUseID); err == nil {
+				t.Error("ResolveAlways succeeded without suggested rules")
+			}
+			if err := a.Resolve(e.ToolUseID, true); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if err := a.Send(context.Background(), "set x to 2"); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := find(events, session.ApprovalResolved, "t1"); res.Rules != nil {
+		t.Errorf("approval_resolved rules = %q, want none", res.Rules)
+	}
+}
+
+// Restore grants the session rules an earlier "always allow" added.
+func TestRestoreGrantsSessionRules(t *testing.T) {
+	yes := true
+	events := []session.Event{
+		{Session: "s1", Seq: 1, Type: session.UserMessage, Text: "hi"},
+		{Session: "s1", Seq: 2, Step: 1, Type: session.ToolCall, ToolUseID: "t1", Tool: "bash", Input: json.RawMessage(`{"command":"make"}`)},
+		{Session: "s1", Seq: 3, Step: 1, Type: session.ApprovalRequested, ToolUseID: "t1", Tool: "bash", Rules: []string{"bash(make)"}},
+		{Session: "s1", Seq: 4, Step: 1, Type: session.ApprovalResolved, ToolUseID: "t1", Approved: &yes, Rules: []string{"bash(make)"}},
+		{Session: "s1", Seq: 5, Step: 1, Type: session.ToolResult, ToolUseID: "t1", Tool: "bash", Output: "ok"},
+		{Session: "s1", Seq: 6, Type: session.TurnDone},
+	}
+	var a Agent
+	var granted []string
+	a.Grant = func(rules []string) error { granted = append(granted, rules...); return nil }
+	if err := a.Restore(events); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(granted, []string{"bash(make)"}) {
+		t.Errorf("granted %q, want [bash(make)]", granted)
+	}
+
+	// The rules can't be dropped silently.
+	var b Agent
+	if err := b.Restore(events); err == nil {
+		t.Error("Restore without Grant succeeded, losing the session rules")
 	}
 }
 

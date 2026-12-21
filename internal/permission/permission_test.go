@@ -3,6 +3,7 @@ package permission
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -499,5 +500,98 @@ func TestUnresolvedPathAsksUnderYolo(t *testing.T) {
 	in = json.RawMessage(`{"path": "src/a.go", "content": ""}`)
 	if got := p.Decide("write_file", in); got.Action != Allow {
 		t.Errorf("src/a.go under -yolo: %s (%s), want allow", got.Action, got.Reason)
+	}
+}
+
+// An ask suggests the rules that would allow the call, so a client can offer
+// "always allow"; only rules that really would allow it.
+func TestSuggest(t *testing.T) {
+	p := mustParse(t, `{"allow": ["bash(ls *)", "bash(git status *)"], "ask": ["bash(rm *)"],
+		"deny": ["bash(git push *)", "write_file(src/secret/**)"]}`)
+	for _, tc := range []struct {
+		tool  string
+		input json.RawMessage
+		want  []string
+	}{
+		{"bash", bash("go test ./..."), []string{"bash(go test *)"}},
+		{"bash", bash("ls; make deploy"), []string{"bash(make deploy *)"}},
+		{"bash", bash("npm install && npm test"), []string{"bash(npm install *)", "bash(npm test *)"}},
+		{"bash", bash("python3 x.py"), []string{"bash(python3 x.py)"}},
+		{"bash", bash("./run.sh --fast"), []string{"bash(./run.sh --fast)"}},
+		{"bash", bash("make"), []string{"bash(make)"}},
+		{"bash", bash("rm -rf build"), nil},     // an ask rule: an allow can't override it
+		{"bash", bash("ls $HOME"), nil},         // expansion: rules can't allow it
+		{"bash", bash("FOO=1 make"), nil},       // an assignment
+		{"bash", bash("git $x origin"), nil},    // could be a denied command
+		{"bash", bash("echo 'a b'"), nil},       // a word with a space: no rule says it
+		{"bash", bash("sh -c 'git push'"), nil}, // the same
+		{"bash", bash("grep -r '*.go' ."), nil}, // a * in a word would be a glob
+		{"bash", bash("git push"), nil},         // denied
+		{"bash", bash("ls"), nil},               // allowed already
+		{"write_file", file("docs/a.md"), []string{"write_file(docs/**)"}},
+		{"write_file", file("docs/sub/a.md"), []string{"write_file(docs/sub/**)"}},
+		{"write_file", file("notes.md"), []string{"write_file(notes.md)"}},
+		{"write_file", file("./notes.md"), []string{"write_file(notes.md)"}},
+		{"write_file", file("src/secret/k"), nil}, // denied
+		{"write_file", file("/etc/x"), nil},       // outside the workspace
+		{"write_file", file("../x"), nil},
+		{"write_file", file("a*b.md"), nil},
+	} {
+		d := p.Decide(tc.tool, tc.input)
+		if !slices.Equal(d.Suggest, tc.want) {
+			t.Errorf("%s %s: suggest %q, want %q (%s: %s)", tc.tool, tc.input, d.Suggest, tc.want, d.Action, d.Reason)
+		}
+	}
+
+	// A path that leads outside the workspace gets no suggestion.
+	p.Resolve = func(path string) (string, error) {
+		if path == "src/out" {
+			return "/etc/passwd", nil
+		}
+		return path, nil
+	}
+	if d := p.Decide("write_file", file("src/out")); d.Suggest != nil {
+		t.Errorf("src/out leading outside: suggest %q, want none", d.Suggest)
+	}
+}
+
+// Session rules added with Allow work like allow rules from the file:
+// deny and ask rules still beat them.
+func TestAllow(t *testing.T) {
+	p := mustParse(t, `{"ask": ["bash(rm *)"], "deny": ["bash(git push *)"]}`)
+	p.Yolo = true // with a deny rule, unknown commands ask even so
+	if d := p.Decide("bash", bash("go test ./...")); d.Action != Ask {
+		t.Fatalf("before: %s (%s), want ask", d.Action, d.Reason)
+	}
+	for _, r := range []string{"bash(go test *)", "bash(git *)", "bash(rm *)", "write_file(docs/**)"} {
+		if err := p.Allow(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		tool  string
+		input json.RawMessage
+		want  Action
+	}{
+		{"bash", bash("go test ./..."), Allow},
+		{"bash", bash("git status"), Allow},
+		{"bash", bash("git push"), Deny}, // deny beats the session allow
+		{"write_file", file("docs/a.md"), Allow},
+	} {
+		if d := p.Decide(tc.tool, tc.input); d.Action != tc.want {
+			t.Errorf("%s %s: %s (%s), want %s", tc.tool, tc.input, d.Action, d.Reason, tc.want)
+		}
+	}
+	p.Yolo = false
+	if d := p.Decide("bash", bash("rm x")); d.Action != Ask {
+		t.Errorf("rm x: %s (%s), want ask: the ask rule beats the session allow", d.Action, d.Reason)
+	}
+	if d := p.Decide("bash", bash("go test ./...")); !strings.Contains(d.Reason, "go test *") {
+		t.Errorf("reason %q, want it to name the session rule", d.Reason)
+	}
+	for _, bad := range []string{"bash(", "nope(x)", "bash()", "write_file([)"} {
+		if err := p.Allow(bad); err == nil {
+			t.Errorf("Allow(%q) succeeded", bad)
+		}
 	}
 }
