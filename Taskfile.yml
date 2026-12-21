@@ -102,58 +102,63 @@ tasks:
     # holds native binaries for one platform (linux in the sandbox). Running
     # the app in the same image keeps them working for both.
     #
-    # The app is model-written code, so like the agent's container it gets
-    # no network: it runs on an internal Docker network, which has no route
-    # out. Docker can't publish a port from such a network, so a second
-    # container, on both networks, forwards the port. It runs only the
-    # forwarder below, never workspace code.
+    # The app is model-written code, so it gets what the agent's container
+    # gets: --network=none and the same limits. Such a container can't
+    # publish a port, so the port goes through a Unix socket on a tmpfs
+    # volume: in the app's container, BRIDGE connects the socket to the
+    # app's localhost port; a second container publishes the port and
+    # FORWARD connects it to the socket. That one runs only FORWARD and
+    # never sees the workspace.
     interactive: true
     deps: [sandbox]
     requires:
       vars: [APP]
     vars:
       PORT: '{{.PORT | default "5173"}}'
-      NET: ultrared-serve
       NAME: 'ultrared-serve-{{.PORT}}'
+      BRIDGE: >-
+        const net = require("net");
+        net.createServer(c => { const a = net.connect({{.PORT}}, "127.0.0.1");
+        c.pipe(a).pipe(c); a.on("error", () => c.destroy()); c.on("error", () => a.destroy()); })
+        .listen("/sock/app.sock")
       FORWARD: >-
         const net = require("net");
-        net.createServer(c => { const a = net.connect({{.PORT}}, "{{.NAME}}");
+        net.createServer(c => { const a = net.connect("/sock/app.sock");
         c.pipe(a).pipe(c); a.on("error", () => c.destroy()); c.on("error", () => a.destroy()); })
         .listen({{.PORT}}, "0.0.0.0")
     preconditions:
       - sh: '[ -d "{{.DIR}}/{{.APP}}" ]'
         msg: 'No app at {{.DIR}}/{{.APP}}. APP is a directory in the workspace, e.g. APP=workout-timer'
+      # Checked before anything starts, so the cleanup below only ever
+      # removes this run's containers, not those of a serve already running.
+      - sh: '! docker container inspect {{.NAME}} {{.NAME}}-port >/dev/null 2>&1 && ! docker volume inspect {{.NAME}}-sock >/dev/null 2>&1'
+        msg: 'Something is already served on port {{.PORT}} ({{.NAME}}). Stop it, or pick another PORT='
     cmds:
-      # Reuse the network only if it is internal: one by that name with a
-      # route out would give the app the network it must not have.
-      - |
-        internal=$(docker network inspect -f '{{"{{.Internal}}"}}' {{.NET}} 2>/dev/null) ||
-          { docker network create --internal {{.NET}} >/dev/null && internal=true; }
-        if [ "$internal" != true ]; then
-          echo "Docker network {{.NET}} exists but is not internal, so the app would get a network. Remove it (docker network rm {{.NET}}) and try again." >&2
-          exit 1
-        fi
-      - defer: docker rm -f {{.NAME}} {{.NAME}}-port >/dev/null 2>&1 || true
-      # The forwarder first: it looks the app up by its container name, unique
-      # per port, on each connection, so serves on different ports never mix.
+      - defer: docker rm -f {{.NAME}} {{.NAME}}-port >/dev/null 2>&1; docker volume rm {{.NAME}}-sock >/dev/null 2>&1 || true
+      - >-
+        docker volume create --opt type=tmpfs --opt device=tmpfs
+        --opt o=uid=$(id -u),gid=$(id -g),mode=0700 {{.NAME}}-sock >/dev/null
       - >-
         docker run -d --rm --init --name {{.NAME}}-port
         -p 127.0.0.1:{{.PORT}}:{{.PORT}}
-        --cap-drop=ALL --security-opt=no-new-privileges --user "$(id -u):$(id -g)"
+        --cap-drop=ALL --security-opt=no-new-privileges
+        --pids-limit=64 --memory=128m --cpus=1
+        --user "$(id -u):$(id -g)" -v {{.NAME}}-sock:/sock
         {{.SANDBOX_IMAGE}} node -e '{{.FORWARD}}' >/dev/null
-      - docker network connect {{.NET}} {{.NAME}}-port
       - 'echo "Open http://localhost:{{.PORT}} (the app has no network). Ctrl-C stops it."'
       # In the foreground, so Ctrl-C reaches docker run, which stops the app.
       # Stopping it is the normal way out, not a failure.
       - ignore_error: true
         cmd: >-
           docker run --rm -i $([ -t 0 ] && echo -t) --init --name {{.NAME}}
-          --network {{.NET}}
+          --network=none
           --cap-drop=ALL --security-opt=no-new-privileges
+          --pids-limit=512 --memory=2g --cpus=2
           --user "$(id -u):$(id -g)"
           -v "$(cd "{{.DIR}}" && pwd):/workspace" -w "/workspace/{{.APP}}"
+          -v {{.NAME}}-sock:/sock -e ULTRARED_BRIDGE='{{.BRIDGE}}'
           {{.SANDBOX_IMAGE}}
-          {{if .CMD}}{{.CMD}}{{else}}npm run dev -- --host 0.0.0.0 --port {{.PORT}}{{end}}
+          sh -c 'node -e "$ULTRARED_BRIDGE" & exec {{if .CMD}}{{.CMD}}{{else}}npm run dev -- --host 127.0.0.1 --port {{.PORT}}{{end}}'
 
   run:host:
     desc: 'Run the agent with tools directly on this machine (no sandbox!). Same DIR and -- flags as run'
