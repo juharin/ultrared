@@ -672,6 +672,9 @@ func TestHereDocuments(t *testing.T) {
 		{"cat <<EOF\n$(git push)\nEOF", Deny, Deny, ""},             // unquoted: $(...) runs
 		{"cat <<EOF\n`git push`\nEOF", Deny, Deny, ""},
 		{"cat <<'EOF'\n$(git push)\nEOF", Ask, Allow, ""},         // quoted: plain text
+		{"cat <<EOF\n\\$(git push)\nEOF", Ask, Allow, ""},         // \$ is a plain $, as in sh
+		{"cat <<EOF\n\\\\$(git push)\nEOF", Deny, Deny, ""},       // \\ is a plain \, then $(...) runs
+		{"cat <<EOF\n\\\\\\$(git push)\nEOF", Ask, Allow, ""},     // \\ then \$
 		{"cat <<EOF\nno end", Ask, Ask, "unclosed here-document"}, // parsing failed: asks even with -yolo
 		// A quoted delimiter may hold spaces: the body ends at the whole of it.
 		{"cat <<'END DOC'\ntext\nEND DOC\ngit push origin main", Deny, Deny, ""},

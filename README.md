@@ -33,7 +33,7 @@ task serve APP=workout-timer       # run an app the agent built; open http://loc
 | `task test-all` | All tests, including the Docker executor test |
 | `task run` / `task run:host` | Run the agent with tools in the sandbox container / directly on your Mac (no sandbox!) |
 | `task sessions` / `task resume ID=…` | List saved sessions / continue one where it stopped |
-| `task serve APP=dir` | Run an app from the workspace in the sandbox image and publish its port (`PORT=5173`; `CMD="…"` for other than `npm run dev`). Run apps this way, not with `npm install` on your Mac in the workspace: `node_modules` holds Linux binaries the agent's container needs, and macOS ones would replace them |
+| `task serve APP=dir` | Run an app from the workspace in the sandbox image and publish its port (`PORT=5173`; `CMD="…"` for other than `npm run dev`). Like the agent's container, the app has no network: it runs on an internal Docker network, and a second container forwards only the port. Run apps this way, not with `npm install` on your Mac in the workspace: `node_modules` holds Linux binaries the agent's container needs, and macOS ones would replace them |
 | `task sandbox` | Build the sandbox image (`sandbox/Dockerfile`). `task run` does this when needed |
 | `task build` | Build `bin/ultrared` |
 | `task vuln` | `govulncheck` on code and dependencies |
