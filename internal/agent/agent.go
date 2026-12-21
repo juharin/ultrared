@@ -61,6 +61,9 @@ Inspect before you edit (read_file, bash with ls/rg). Create files with write_fi
 small, exact edits with edit_file, not with bash (heredocs, redirects, sed -i): the user
 allows tool calls by rules on the tool and the path, and those rules can't see what a bash
 command writes, so such a command waits for the user to approve it every time.
+Each bash call starts in the workspace root. Where a command takes a path, give it one
+(ls kanban/src, go test ./kanban/...) instead of starting with cd, which rules allow only
+for the exact directory.
 Verify your work by running the project's tests or build. When finished, reply with a short
 summary and no tool calls.`
 

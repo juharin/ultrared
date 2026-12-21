@@ -568,8 +568,10 @@ func TestSuggestReadOnly(t *testing.T) {
 	}{
 		{"ls -la", []string{"bash(ls *)"}},
 		{"ls kanban devsite", []string{"bash(ls *)"}}, // not a subcommand
-		{"cd /workspace", []string{"bash(cd *)"}},
-		{"cd /workspace/kanban && ls node_modules | wc -l", []string{"bash(cd *)", "bash(ls *)", "bash(wc *)"}},
+		// cd changes where the commands after it run, so cd * would let
+		// an allowed command run anywhere: it stays exact.
+		{"cd /workspace", []string{"bash(cd /workspace)"}},
+		{"cd /workspace/kanban && ls node_modules | wc -l", []string{"bash(cd /workspace/kanban)", "bash(ls *)", "bash(wc *)"}},
 		{"head -30 src/App.test.jsx", []string{"bash(head *)"}},
 		{"cat kanban/package.json", []string{"bash(cat *)"}},
 		{"pwd", []string{"bash(pwd *)"}},
