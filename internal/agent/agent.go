@@ -10,6 +10,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -35,18 +36,22 @@ type Agent struct {
 	Environment string
 
 	// Emit receives every event, in order, on the goroutine running Send.
-	// It may call Resolve. nil drops events.
+	// It may call Resolve or ResolveAlways. nil drops events.
 	Emit func(session.Event)
 	// Permit decides, before a tool call runs, whether it runs (Allow), must
 	// be approved by a client first (Ask), or is refused (Deny); the reason
 	// goes into approval_requested, or into the error result of a refused
 	// call. nil allows everything. permission.Policy.Decide is one.
 	Permit func(tool string, input json.RawMessage) permission.Decision
+	// Grant adds allow rules for the rest of the session, when a client
+	// answers "always allow" and when Restore finds rules an earlier answer
+	// added. permission.Policy.Allow, called once per rule, is one.
+	Grant func(rules []string) error
 
 	mu      sync.Mutex
 	seq     int64
-	step    int64                // model responses so far; only Send and Restore touch it
-	pending map[string]chan bool // tool_use_id -> answer, while waiting for approval
+	step    int64                       // model responses so far; only Send and Restore touch it
+	pending map[string]*pendingApproval // tool_use_id -> request, while waiting for approval
 
 	conversation []anthropic.MessageParam
 }
@@ -121,7 +126,7 @@ func (a *Agent) runTool(ctx context.Context, step int64, id, name string, input 
 		switch d.Action {
 		case permission.Allow:
 		case permission.Ask:
-			if ok, why := a.awaitApproval(ctx, step, id, name, input, d.Reason); !ok {
+			if ok, why := a.awaitApproval(ctx, step, id, name, input, d); !ok {
 				return why, true
 			}
 		default:
@@ -136,45 +141,83 @@ func (a *Agent) runTool(ctx context.Context, step int64, id, name string, input 
 	return "ERROR: unknown tool " + name, true
 }
 
+// pendingApproval is a request waiting for a client's answer.
+type pendingApproval struct {
+	rules  []string    // what "always allow" would add
+	answer chan answer // buffered: answering never blocks, even from inside Emit
+}
+
+type answer struct {
+	allow, always bool
+}
+
 // awaitApproval emits approval_requested and blocks until a client calls
-// Resolve or the turn is cancelled. It reports whether the tool may run and,
-// if not, why.
-func (a *Agent) awaitApproval(ctx context.Context, step int64, id, name string, input json.RawMessage, reason string) (bool, string) {
-	answer := make(chan bool, 1) // buffered: Resolve never blocks, even when called from inside Emit
+// Resolve or ResolveAlways, or the turn is cancelled. It reports whether the
+// tool may run and, if not, why.
+func (a *Agent) awaitApproval(ctx context.Context, step int64, id, name string, input json.RawMessage, d permission.Decision) (bool, string) {
+	req := &pendingApproval{rules: d.Suggest, answer: make(chan answer, 1)}
 	a.mu.Lock()
 	if a.pending == nil {
-		a.pending = make(map[string]chan bool)
+		a.pending = make(map[string]*pendingApproval)
 	}
-	a.pending[id] = answer
+	a.pending[id] = req
 	a.mu.Unlock()
 
-	a.emit(session.Event{Type: session.ApprovalRequested, Step: step, ToolUseID: id, Tool: name, Input: input, Reason: reason})
+	a.emit(session.Event{Type: session.ApprovalRequested, Step: step, ToolUseID: id, Tool: name, Input: input, Reason: d.Reason, Rules: d.Suggest})
 
-	allow, why := false, "denied by user"
+	var ans answer
+	why := "denied by user"
 	select {
-	case allow = <-answer:
+	case ans = <-req.answer:
 	case <-ctx.Done():
 		a.mu.Lock()
 		delete(a.pending, id)
 		a.mu.Unlock()
 		why = "interrupted while waiting for approval"
 	}
-	a.emit(session.Event{Type: session.ApprovalResolved, Step: step, ToolUseID: id, Approved: &allow})
-	return allow, why
+	var granted []string
+	if ans.always && a.Grant != nil {
+		// If the rules can't be added, the call is still approved, once.
+		if err := a.Grant(req.rules); err == nil {
+			granted = req.rules
+		}
+	}
+	a.emit(session.Event{Type: session.ApprovalResolved, Step: step, ToolUseID: id, Approved: &ans.allow, Rules: granted})
+	return ans.allow, why
 }
 
 // Resolve answers a pending approval request. Any client may call it, from
 // any goroutine, including from inside Emit. The first answer wins; it is an
 // error if nothing is waiting for that tool_use_id.
 func (a *Agent) Resolve(toolUseID string, allow bool) error {
+	return a.answer(toolUseID, answer{allow: allow})
+}
+
+// ResolveAlways approves a pending request and adds the rules its
+// approval_requested event offered, through Grant, so that calls they
+// match run without asking for the rest of the session. It is an error if
+// the request offered no rules; it then still waits for an answer.
+func (a *Agent) ResolveAlways(toolUseID string) error {
+	return a.answer(toolUseID, answer{allow: true, always: true})
+}
+
+func (a *Agent) answer(toolUseID string, ans answer) error {
 	a.mu.Lock()
-	answer, ok := a.pending[toolUseID]
+	req, ok := a.pending[toolUseID]
+	switch {
+	case !ok:
+		a.mu.Unlock()
+		return fmt.Errorf("no pending approval for %s", toolUseID)
+	case ans.always && len(req.rules) == 0:
+		a.mu.Unlock()
+		return fmt.Errorf("approval %s offers no rules to always allow", toolUseID)
+	case ans.always && a.Grant == nil:
+		a.mu.Unlock()
+		return errors.New("always allow: the agent has no Grant")
+	}
 	delete(a.pending, toolUseID)
 	a.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("no pending approval for %s", toolUseID)
-	}
-	answer <- allow
+	req.answer <- ans
 	return nil
 }
 

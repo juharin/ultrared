@@ -55,8 +55,10 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 type Action string
@@ -72,7 +74,12 @@ const (
 type Decision struct {
 	Action Action
 	Reason string
-	firm   bool // an ask that -yolo must not turn into an allow
+	// Suggest, on an ask, is the allow rules that would let the call run,
+	// e.g. "bash(go test *)", for a client to offer as "always allow". Empty
+	// when no allow rule can: an ask rule matched, or something rules can't
+	// check (an expansion, an assignment, a path that leaves the workspace).
+	Suggest []string
+	firm    bool // an ask that -yolo must not turn into an allow
 }
 
 type Rule struct {
@@ -84,8 +91,11 @@ type Rule struct {
 
 func (r Rule) String() string { return string(r.Action) + " " + r.text }
 
-// Policy is a parsed set of rules. Decide is safe for concurrent use.
+// Policy is a parsed set of rules. Decide and Allow are safe for concurrent
+// use, as long as nothing else changes the fields meanwhile.
 type Policy struct {
+	mu    sync.RWMutex
+	tools []string // the known tool names, if Parse was given them
 	Rules []Rule
 	// Yolo turns every ask into an allow. Deny rules still apply.
 	Yolo bool
@@ -121,7 +131,7 @@ func Parse(data []byte, tools []string) (*Policy, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("permission rules: unexpected data after the rules object")
 	}
-	p := &Policy{}
+	p := &Policy{tools: tools}
 	for _, list := range []struct {
 		action Action
 		rules  []string
@@ -150,7 +160,7 @@ func parseRule(action Action, s string, tools []string) (Rule, error) {
 			return r, fmt.Errorf("empty pattern; write just %q for every call", r.Tool)
 		}
 	}
-	if !slices.Contains(tools, r.Tool) {
+	if tools != nil && !slices.Contains(tools, r.Tool) {
 		return r, fmt.Errorf("unknown tool %q (known: %s)", r.Tool, strings.Join(tools, ", "))
 	}
 	if r.Pattern != "" && r.Tool != "bash" {
@@ -165,12 +175,123 @@ func parseRule(action Action, s string, tools []string) (Rule, error) {
 
 // Decide applies the rules to one tool call.
 func (p *Policy) Decide(tool string, input json.RawMessage) Decision {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	d := p.decide(tool, input)
 	if d.Action == Ask && p.Yolo && !d.firm {
 		return Decision{Action: Allow, Reason: d.Reason + "; allowed by -yolo"}
 	}
+	if d.Action == Ask {
+		d.Suggest = p.suggest(tool, input)
+	}
 	return d
 }
+
+// Allow adds an allow rule, such as one Decide suggested, for as long as
+// the policy lives: the session. Like any allow rule, deny and ask rules
+// still beat it.
+func (p *Policy) Allow(rule string) error {
+	r, err := parseRule(Allow, rule, p.tools)
+	if err != nil {
+		return fmt.Errorf("session rule %q: %w", rule, err)
+	}
+	r.text += " (this session)"
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.Rules = append(p.Rules, r)
+	return nil
+}
+
+// suggest returns allow rules that would let the call run, or nil. The
+// candidates are checked: with them added, the call must be allowed.
+func (p *Policy) suggest(tool string, input json.RawMessage) []string {
+	cands := p.candidates(tool, input)
+	if len(cands) == 0 {
+		return nil
+	}
+	q := &Policy{Rules: slices.Clone(p.Rules), Resolve: p.Resolve}
+	for _, c := range cands {
+		r, err := parseRule(Allow, c, nil)
+		if err != nil {
+			return nil
+		}
+		q.Rules = append(q.Rules, r)
+	}
+	if q.decide(tool, input).Action != Allow {
+		return nil
+	}
+	return cands
+}
+
+// candidates proposes allow rules for a call: for a bash command, one per
+// part no rule matches; for a path, its directory (or the file, at the top).
+func (p *Policy) candidates(tool string, input json.RawMessage) []string {
+	var in struct {
+		Command *string `json:"command"`
+		Path    *string `json:"path"`
+	}
+	if json.Unmarshal(input, &in) != nil {
+		return nil
+	}
+	switch {
+	case tool == "bash" && in.Command != nil:
+		parts, problems := splitCommand(*in.Command)
+		if len(problems) > 0 {
+			return nil
+		}
+		var out []string
+		for _, words := range parts {
+			values := make([]string, len(words))
+			for i, w := range words {
+				values[i] = w.value
+			}
+			if _, ok := p.first("bash", func(r Rule) bool { return matchWords(strings.Fields(r.Pattern), values) }); ok {
+				continue
+			}
+			c := commandPattern(values)
+			if c == "" {
+				return nil
+			}
+			if c = "bash(" + c + ")"; !slices.Contains(out, c) {
+				out = append(out, c)
+			}
+		}
+		return out
+	case in.Path != nil:
+		p := *in.Path
+		if p == "" || strings.ContainsAny(p, "*?[]{}()\\:") || strings.HasPrefix(p, "/") {
+			return nil
+		}
+		p = path.Clean(p)
+		if p == "." || p == ".." || strings.HasPrefix(p, "../") {
+			return nil
+		}
+		if dir := path.Dir(p); dir != "." {
+			p = dir + "/**"
+		}
+		return []string{tool + "(" + p + ")"}
+	}
+	return nil
+}
+
+// commandPattern is the bash pattern to suggest for a command's words: the
+// command and its subcommand followed by *, like "go test *", when the
+// second word is a plain subcommand, and the exact words otherwise, so that
+// "rm -rf build" doesn't become "rm *". "" if a word can't be written in a
+// pattern (it has a space, a quote or a glob character).
+func commandPattern(values []string) string {
+	for _, w := range values {
+		if w == "" || strings.ContainsAny(w, "*?[]{}()\\\"' \t\n") {
+			return ""
+		}
+	}
+	if len(values) >= 2 && subcommand.MatchString(values[1]) {
+		return values[0] + " " + values[1] + " *"
+	}
+	return strings.Join(values, " ")
+}
+
+var subcommand = regexp.MustCompile(`^[a-z][a-z0-9_:-]*$`)
 
 func (p *Policy) decide(tool string, input json.RawMessage) Decision {
 	var in struct {

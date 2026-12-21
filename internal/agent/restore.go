@@ -42,6 +42,7 @@ func (a *Agent) Restore(events []session.Event) error {
 		calls   []string
 		results = map[string]anthropic.ContentBlockParamUnion{}
 		waiting = map[string]bool{} // calls with an unanswered approval request
+		granted []string            // session rules "always allow" answers added
 	)
 	flush := func() {
 		if len(blocks) == 0 {
@@ -96,12 +97,21 @@ func (a *Agent) Restore(events []session.Event) error {
 			waiting[e.ToolUseID] = true
 		case session.ApprovalResolved:
 			delete(waiting, e.ToolUseID)
+			granted = append(granted, e.Rules...)
 		case session.ToolResult:
 			results[e.ToolUseID] = anthropic.NewToolResultBlock(e.ToolUseID, e.Output, e.IsError)
 		}
 		// turn_done doesn't change the history.
 	}
 	flush()
+	if len(granted) > 0 {
+		if a.Grant == nil {
+			return errors.New("restore: the session added rules, but the agent has no Grant to add them")
+		}
+		if err := a.Grant(granted); err != nil {
+			return fmt.Errorf("restore: %w", err)
+		}
+	}
 
 	a.mu.Lock()
 	a.seq = lastSeq

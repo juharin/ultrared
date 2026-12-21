@@ -69,6 +69,16 @@ func main() {
 	}
 	policy.Yolo = *yolo
 	ag.Permit = policy.Decide
+	// "Always allow" adds rules to the policy for this session only; the
+	// rules file is left alone. The session log keeps them for -resume.
+	ag.Grant = func(rules []string) error {
+		for _, r := range rules {
+			if err := policy.Allow(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
 	// The event log: one JSON event per line, the same events any client sees.
 	// Set up, and a resumed session restored, before the container starts, so
@@ -92,6 +102,9 @@ func main() {
 				fail(err)
 			}
 			fmt.Printf("Resumed session %s: %s\n", ag.SessionID, recap(events))
+			if rules := sessionRules(events); len(rules) > 0 {
+				fmt.Println("session rules (always allowed):", strings.Join(rules, ", "))
+			}
 		}
 	}
 
@@ -156,9 +169,22 @@ func main() {
 		}
 		if e.Type == session.ApprovalRequested {
 			// The tool_call line just above shows the input.
-			fmt.Printf("  \033[31mallow\033[0m %s? \033[90m(%s)\033[0m [y/N] ", e.Tool, e.Reason)
+			choices := "[y/N]"
+			if len(e.Rules) > 0 {
+				fmt.Printf("  \033[90ma = always allow %s for this session\033[0m\n", strings.Join(e.Rules, ", "))
+				choices = "[y/a/N]"
+			}
+			fmt.Printf("  \033[31mallow\033[0m %s? \033[90m(%s)\033[0m %s ", e.Tool, e.Reason, choices)
 			ans, _ := readLine()
-			ag.Resolve(e.ToolUseID, strings.TrimSpace(strings.ToLower(ans)) == "y")
+			switch ans = strings.TrimSpace(strings.ToLower(ans)); {
+			case ans == "a" && len(e.Rules) > 0:
+				if err := ag.ResolveAlways(e.ToolUseID); err != nil {
+					fmt.Println("  always allow failed, allowing once:", err)
+					ag.Resolve(e.ToolUseID, true)
+				}
+			default:
+				ag.Resolve(e.ToolUseID, ans == "y")
+			}
 		}
 	}
 
