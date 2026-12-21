@@ -729,3 +729,34 @@ func TestComments(t *testing.T) {
 		}
 	}
 }
+
+// In an unquoted here-document body, only the $(...) parts are commands, so
+// the scan must end a substitution where the shell does: text after an end
+// found too early is skipped as body. Codex review: a ) in a comment.
+func TestHereDocumentSubstitutionEnd(t *testing.T) {
+	p := mustParse(t, `{"allow": ["bash(cat *)", "bash(echo *)"], "deny": ["bash(git push *)"]}`)
+	for _, tc := range []struct {
+		cmd        string
+		want, yolo Action
+	}{
+		{"cat <<EOF\n$(echo # )\ngit push origin main)\nEOF", Deny, Deny},
+		{"echo $(echo # )\ngit push origin main)", Deny, Deny},
+		{"cat <<EOF\n$(echo a#b) (note)\nEOF", Ask, Allow}, // mid-word # is a letter
+		{"cat <<EOF\n$(echo ${#x})\nEOF", Ask, Allow},      // ${#x} is a length
+		// A case pattern's ) and a ) in a nested here-document don't end
+		// the substitution either; the scan doesn't follow those, so they ask.
+		{"cat <<EOF\n$(case x in x) git push;; esac)\nEOF", Ask, Ask},
+		{"cat <<EOF\n$(case echo in echo) git push;; esac)\nEOF", Ask, Ask},
+		{"cat <<EOF\n$(cat <<X\n)\nX\ngit push)\nEOF", Ask, Ask},
+		{"cat <<EOF\n$(echo hi) (casework)\nEOF", Ask, Allow}, // not the word case
+	} {
+		p.Yolo = false
+		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.want {
+			t.Errorf("%q: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.want)
+		}
+		p.Yolo = true
+		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.yolo {
+			t.Errorf("yolo %q: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.yolo)
+		}
+	}
+}
