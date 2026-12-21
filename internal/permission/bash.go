@@ -414,7 +414,8 @@ func ansiC(rs []rune, open int) (end int, value string, wild bool) {
 }
 
 // closing returns the index of the ) that closes the ( at rs[open], skipping
-// quoted text, escapes and backticks, or len(rs) if nothing closes it.
+// quoted text, escapes, backticks and comments, or len(rs) if nothing closes
+// it.
 func closing(rs []rune, open int) int {
 	depth := 0
 	for j := open; j < len(rs); j++ {
@@ -434,6 +435,15 @@ func closing(rs []rune, open int) int {
 				if rs[j] == '\\' {
 					j++
 				}
+			}
+		case '#':
+			// A comment, as in the shell: at the start of a word it runs to
+			// the end of the line, and a ) in it doesn't close anything.
+			if j > open+1 && !strings.ContainsRune(" \t\n;&|()<>", rs[j-1]) {
+				break
+			}
+			for j+1 < len(rs) && rs[j+1] != '\n' {
+				j++
 			}
 		case '(':
 			depth++
