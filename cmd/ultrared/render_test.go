@@ -36,3 +36,31 @@ func TestScreenStreamsText(t *testing.T) {
 		t.Errorf("screen output:\n got %q\nwant %q", got, want)
 	}
 }
+
+// The question is a short last line, whatever the reason and the rules: a
+// long reason used to wrap, and the answer landed mid-line (session
+// f71ed7d73a3e).
+func TestApprovalPrompt(t *testing.T) {
+	long := "no rule matches sed -i s/" + strings.Repeat("x", 400) + "/ src/App.test.jsx"
+	for _, tc := range []struct {
+		e    session.Event
+		last string
+	}{
+		{session.Event{Tool: "bash", Reason: long}, "allow\033[0m bash? [y/N] "},
+		{session.Event{Tool: "bash", Reason: "no rule matches make", Rules: []string{"bash(make)"}}, "allow\033[0m bash? [y/a/N] "},
+	} {
+		var out strings.Builder
+		approvalPrompt(&out, tc.e)
+		lines := strings.Split(out.String(), "\n")
+		last := lines[len(lines)-1]
+		if !strings.HasSuffix(last, tc.last) || len(last) > 40 {
+			t.Errorf("last line %q, want a short one ending in %q", last, tc.last)
+		}
+		if !strings.Contains(lines[0], "why: no rule matches") || len(lines[0]) > 330 {
+			t.Errorf("reason line %q, want the reason, truncated", lines[0])
+		}
+		if len(tc.e.Rules) > 0 && !strings.Contains(out.String(), "a = always allow bash(make)") {
+			t.Errorf("no always-allow line in %q", out.String())
+		}
+	}
+}

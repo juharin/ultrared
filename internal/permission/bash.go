@@ -111,6 +111,61 @@ func splitCommand(cmd string) (parts [][]shellWord, problems []string) {
 		return string(rs[start:min(end+1, len(rs))])
 	}
 
+	// Here-documents whose bodies start after the current line.
+	type hereDoc struct {
+		delim         string
+		quoted, strip bool // quoted: no expansion in the body; strip: <<- drops leading tabs
+	}
+	var docs []hereDoc
+	// bodies skips the bodies of docs, which start at rs[from]. An unquoted
+	// body is input with $(...) and backticks expanded, so the commands in
+	// those are parts too; the rest is not commands. It returns the index of
+	// the last character read.
+	bodies := func(from int) int {
+		i := from
+		for _, d := range docs {
+			start, end := i, len(rs)
+			for line := i; line < len(rs); {
+				eol := line
+				for eol < len(rs) && rs[eol] != '\n' {
+					eol++
+				}
+				text := string(rs[line:eol])
+				if d.strip {
+					text = strings.TrimLeft(text, "\t")
+				}
+				if text == d.delim {
+					end, i = line, eol+1
+					break
+				}
+				line = eol + 1
+			}
+			if end == len(rs) {
+				flag("an unclosed here-document")
+				i = len(rs)
+			}
+			if d.quoted {
+				continue
+			}
+			for k := start; k < end; k++ {
+				switch {
+				case rs[k] == '\\':
+					k++
+				case rs[k] == '$' && k+1 < end && rs[k+1] == '(':
+					close := closing(rs, k+1)
+					substitution(k, k+2, close)
+					k = close
+				case rs[k] == '`':
+					close := closingBacktick(rs, k)
+					substitution(k, k+1, close)
+					k = close
+				}
+			}
+		}
+		docs = nil
+		return i - 1
+	}
+
 	for i := 0; i < len(rs); i++ {
 		c := rs[i]
 		next := rune(0)
@@ -120,7 +175,12 @@ func splitCommand(cmd string) (parts [][]shellWord, problems []string) {
 		switch c {
 		case ' ', '\t', '\r':
 			endWord()
-		case '\n', ';', '|':
+		case '\n':
+			endPart()
+			if len(docs) > 0 {
+				i = bodies(i + 1)
+			}
+		case ';', '|':
 			endPart()
 		case '&':
 			if strings.HasSuffix(cur.raw, ">") || next == '>' { // 2>&1, &>/dev/null
@@ -248,6 +308,37 @@ func splitCommand(cmd string) (parts [][]shellWord, problems []string) {
 			flag("a subshell")
 			add(")", ")")
 		case '<', '>':
+			if c == '<' && next == '<' && (i+2 >= len(rs) || rs[i+2] != '<') {
+				// A here-document: <<WORD, <<-WORD, <<'WORD'. Its body
+				// follows the line, read by bodies at the newline.
+				flag("a here-document")
+				if strings.Trim(cur.raw, "0123456789") == "" {
+					cur, inCur = word{}, false // an fd: 0<<EOF
+				} else {
+					endWord()
+				}
+				j := i + 2
+				d := hereDoc{strip: j < len(rs) && rs[j] == '-'}
+				if d.strip {
+					j++
+				}
+				for j < len(rs) && (rs[j] == ' ' || rs[j] == '\t') {
+					j++
+				}
+				var delim []rune
+				for ; j < len(rs) && !strings.ContainsRune(" \t\n;&|<>()", rs[j]); j++ {
+					switch rs[j] {
+					case '\'', '"', '\\':
+						d.quoted = true
+					default:
+						delim = append(delim, rs[j])
+					}
+				}
+				d.delim = string(delim)
+				docs = append(docs, d)
+				i = j - 1
+				break
+			}
 			cur.redirect = true
 			if next != '(' {
 				add(string(c), string(c))

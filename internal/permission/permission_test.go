@@ -630,3 +630,43 @@ func TestAllow(t *testing.T) {
 		}
 	}
 }
+
+// A here-document's body is input, not commands: rules don't read it as
+// commands, but what it can run (an unquoted body's $(...) and backticks)
+// still counts. Session f71ed7d73a3e's cat > src/sound.js <<'EOF' got the
+// reason "/* storage unavailable could expand to match deny ...".
+func TestHereDocuments(t *testing.T) {
+	p := mustParse(t, `{"allow": ["bash(cat *)", "bash(ls *)"], "deny": ["bash(git push *)"]}`)
+	for _, tc := range []struct {
+		cmd        string
+		want, yolo Action
+		reason     string // in the reason without -yolo, if set
+	}{
+		{"cat > src/a.js <<'EOF'\n/* storage unavailable */\nconst x = 1;\nEOF", Ask, Allow, "redirect"},
+		{"cat <<'EOF'\ngit push origin main\nEOF", Ask, Allow, "here-document"},
+		{"cat <<EOF\ngit push\nEOF", Ask, Allow, "here-document"},
+		{"cat <<-EOF\n\tgit push\n\tEOF", Ask, Allow, "here-document"}, // <<- strips tabs, also before EOF
+		{"cat <<\"EOF\"\ngit push\nEOF", Ask, Allow, ""},
+		{"cat <<E\\OF\ngit push\nEOF", Ask, Allow, ""},
+		{"cat <<EOF\nEOF\ngit push", Deny, Deny, ""},                // after the body, commands again
+		{"cat <<EOF | ls\nbody\nEOF\nls; git push", Deny, Deny, ""}, // body after the whole line
+		{"cat <<A <<B\na\nA\ngit push\nB\nls", Ask, Allow, ""},      // two bodies, in order
+		{"cat <<EOF\n$(git push)\nEOF", Deny, Deny, ""},             // unquoted: $(...) runs
+		{"cat <<EOF\n`git push`\nEOF", Deny, Deny, ""},
+		{"cat <<'EOF'\n$(git push)\nEOF", Ask, Allow, ""}, // quoted: plain text
+		{"cat <<EOF\nno end", Ask, Allow, "unclosed here-document"},
+		{"cat 0<<EOF\nx\nEOF", Ask, Allow, ""}, // an fd before <<
+		{"cat <<< 'git push'", Ask, Allow, ""}, // a here-string, not a here-document
+		{"git push <<EOF\nx\nEOF", Deny, Deny, ""},
+	} {
+		p.Yolo = false
+		got := p.Decide("bash", bash(tc.cmd))
+		if got.Action != tc.want || !strings.Contains(got.Reason, tc.reason) {
+			t.Errorf("%q: %s (%s), want %s mentioning %q", tc.cmd, got.Action, got.Reason, tc.want, tc.reason)
+		}
+		p.Yolo = true
+		if got := p.Decide("bash", bash(tc.cmd)); got.Action != tc.yolo {
+			t.Errorf("yolo %q: %s (%s), want %s", tc.cmd, got.Action, got.Reason, tc.yolo)
+		}
+	}
+}
